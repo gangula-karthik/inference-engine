@@ -26,7 +26,7 @@ public:
         calls++;
         slices.push_back(tokens);
         int t = int(tokens.size());
-        mx::array kv = mx::zeros({n_kv, t, head_dim}, mx::float32);
+        mx::array kv = mx::zeros({1, t, n_kv, head_dim}, mx::float32);
         for (int v = 0; v < visits; v++) cache.Append(v, kv, kv);
         TokenId next = (tokens.back() + 1) % kVocab;
         std::vector<float> logits(kVocab, 0.0f);
@@ -54,7 +54,7 @@ public:
 
 ModelConfig MakeConfig(TokenId eos) {
     ModelConfig c;
-    c.num_layers = 2;
+    c.num_layers = 7;
     c.loop.core_start = 1;
     c.loop.core_end = 1;
     c.loop.num_passes = 1;
@@ -62,6 +62,7 @@ ModelConfig MakeConfig(TokenId eos) {
     c.head_dim = 8;
     c.vocab_size = kVocab;
     c.eos_token_id = eos;
+    c.sliding_window_size = 4;
     return c;
 }
 
@@ -74,7 +75,7 @@ struct Rig {
 
     Rig(size_t pool_blocks, int block_tokens, TokenId eos)
         : config(MakeConfig(eos)),
-          pool(2, 8, block_tokens, pool_blocks * size_t(4 * 2 * 8 * block_tokens)),
+          pool(2, 8, block_tokens, 1, pool_blocks * size_t(64 * block_tokens)),
           engine(config, model, tokenizer,
                  [](const SamplingParams&) { return std::make_unique<FakeSampler>(); },
                  pool) {
@@ -359,7 +360,7 @@ TEST_CASE("session reuse prefills only the delta") {
 }
 
 TEST_CASE("preemption restores the sequence to waiting with prompt plus output merged") {
-    Rig rig(14, 4, 63);
+    Rig rig(29, 4, 63);
     SamplingParams params;
     params.max_tokens = 20;
     RequestId r1 = rig.engine.Submit({0}, params, std::nullopt);
@@ -387,7 +388,7 @@ TEST_CASE("preemption restores the sequence to waiting with prompt plus output m
 }
 
 TEST_CASE("idle sessions are evicted lru under pressure") {
-    Rig rig(12, 4, 63);
+    Rig rig(32, 4, 63);
     SamplingParams params;
     params.max_tokens = 4;
 

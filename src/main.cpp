@@ -76,10 +76,11 @@ int main(int argc, char** argv) {
     auto weights = Weights::Load(args.model_dir);
     auto model = std::make_unique<InklingModel>(config, std::move(weights));
 
-    size_t block_bytes = 2 * config.num_key_value_heads * config.head_dim * 64 * 2;
-    size_t total_blocks = kMemoryBudget / block_bytes;
-    BlockPool pool(config.num_key_value_heads, config.head_dim, 64,
-                   total_blocks * block_bytes);
+    int global_visits = 0;
+    for (int l : config.LayerIndices())
+        if (!config.LayerIsSliding(l)) ++global_visits;
+    BlockPool pool(config.num_key_value_heads, config.head_dim, 64, global_visits,
+                   kMemoryBudget);
 
     Engine engine(config, *model, *tokenizer,
                   [](const SamplingParams& p) { return MakeSampler(p); }, pool);

@@ -29,7 +29,6 @@ mx::array ShortConvolution(const mx::array& x, const mx::array& weight,
     mx::array context = mx::concatenate({state, xf}, 1);
     mx::array next = mx::slice(context, {0, length, 0},
                                {batch, length + width, channels});
-    next.eval();
     cache.ConvState(visit, idx) = next;
 
     mx::array out = mx::conv1d(context, mx::astype(weight, mx::float32),
@@ -61,7 +60,6 @@ mx::array DynamicShortConvolution(const mx::array& x,
     mx::array context = mx::concatenate({state, xf}, 1);
     mx::array next = mx::slice(context, {0, length, 0},
                                {batch, length + width, channels});
-    next.eval();
     cache.ConvState(visit, idx) = next;
 
     mx::array dynamic = mx::reshape(

@@ -24,7 +24,7 @@ struct Sequence {
     size_t prefill_pos = 0;
     size_t generated = 0;
     int block_tokens = 64;
-    int visits = 1;
+    int ring_blocks = 0;
     SamplingParams params;
     std::unique_ptr<ISampler> sampler;
     uint64_t last_used = 0;
@@ -37,9 +37,10 @@ struct Sequence {
 };
 
 inline size_t Sequence::BlocksFor(size_t tokens) const {
-    if (block_tokens <= 0 || tokens == 0) return tokens > 0 ? size_t(visits) : 0;
+    if (tokens == 0) return 0;
+    if (block_tokens <= 0) return size_t(std::max(0, ring_blocks)) + 1;
     size_t per = (tokens + size_t(block_tokens) - 1) / size_t(block_tokens);
-    return size_t(visits > 0 ? visits : 1) * per;
+    return size_t(std::max(0, ring_blocks)) + per;
 }
 
 inline bool Sequence::NeedsBlock() const {

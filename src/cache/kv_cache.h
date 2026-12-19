@@ -29,19 +29,43 @@ public:
     int Offset(int visit) const override;
     mx::array& ConvState(int visit, int idx) override;
 
+    void Eval();
+    bool OnGroupComplete(uint64_t hash);
     void Release();
     size_t NumBlocks() const;
-    uint64_t PrefixHash(int visit, int block_index) const;
+    size_t RingBlocks() const;
 
 private:
-    struct VisitCache {
-        std::vector<Block*> blocks;
-        int offset = 0;
-        bool sliding = false;
-        uint64_t prev_hash = 0;
+    struct RingVisit {
+        mx::array k = EmptyArray();
+        mx::array v = EmptyArray();
+        int end = 0;
+        long total = 0;
     };
+
+    void ChargeRing();
+    void GrowSlab(int cap, mx::Dtype dtype);
+    KvPair AppendRing(RingVisit& ring, const mx::array& k, const mx::array& v);
+    KvPair AppendSlab(int slot, const mx::array& k, const mx::array& v);
+
     const ModelConfig& config_;
     BlockPool& pool_;
-    std::vector<VisitCache> visits_;
+    int n_kv_;
+    int head_dim_;
+    int ring_cap_;
+    int sliding_visits_ = 0;
+    int global_visits_ = 0;
+    std::vector<int> order_;
+    std::vector<int> global_slot_;
+    std::vector<RingVisit> rings_;
+    mx::array slab_k_ = EmptyArray();
+    mx::array slab_v_ = EmptyArray();
+    int slab_cap_ = 0;
+    std::vector<long> global_totals_;
+    int groups_done_ = 0;
+    std::vector<int> owned_;
+    std::vector<int> ring_charge_;
+    bool ring_charged_ = false;
+    mx::array zero_tail_ = EmptyArray();
     std::vector<std::vector<mx::array>> conv_states_;
 };

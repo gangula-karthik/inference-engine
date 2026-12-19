@@ -97,12 +97,8 @@ mx::array Attention::Forward(const mx::array& x, const mx::array& key_input,
 
     q = mx::transpose(q, {0, 2, 1, 3});
 
-    const int kv_channels = n_kv_ * head_dim_;
-    KvPair hist = cache.Append(
-        visit, mx::reshape(k, {b, length, kv_channels}),
-        mx::reshape(v, {b, length, kv_channels}));
-    v = mx::transpose(v, {0, 2, 1, 3});
-    const int total = hist.k.shape(1);
+    KvPair hist = cache.Append(visit, k, v);
+    const int total = hist.k.shape(2);
     int size = total;
     int start = 0;
     if (is_sliding_ && total > sliding_) {
@@ -110,11 +106,7 @@ mx::array Attention::Forward(const mx::array& x, const mx::array& key_input,
         size = sliding_;
     }
     auto history = [&](const mx::array& h) {
-        return mx::transpose(
-            mx::reshape(
-                mx::slice(h, {0, start, 0}, {b, total, kv_channels}),
-                {b, size, n_kv_, head_dim_}),
-            {0, 2, 1, 3});
+        return mx::slice(h, {0, 0, start, 0}, {b, n_kv_, total, head_dim_});
     };
     k = history(hist.k);
     v = history(hist.v);

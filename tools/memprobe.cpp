@@ -42,10 +42,11 @@ int main(int argc, char** argv) {
     auto t_load1 = std::chrono::steady_clock::now();
     std::printf("weights load: %.2f s\n", Secs(t_load0, t_load1));
 
-    size_t block_bytes = 2 * config.num_key_value_heads * config.head_dim * 64 * 2;
-    size_t total_blocks = (12ull << 30) / block_bytes;
-    BlockPool pool(config.num_key_value_heads, config.head_dim, 64,
-                   total_blocks * block_bytes);
+    int global_visits = 0;
+    for (int l : config.LayerIndices())
+        if (!config.LayerIsSliding(l)) ++global_visits;
+    BlockPool pool(config.num_key_value_heads, config.head_dim, 64, global_visits,
+                   12ull << 30);
     KVCache cache(config, pool);
 
     auto& alloc = mlx::core::metal::allocator();

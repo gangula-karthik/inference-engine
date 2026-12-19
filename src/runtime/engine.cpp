@@ -19,7 +19,7 @@ struct Engine::Impl {
     BlockPool& pool;
     Scheduler scheduler;
     int block_tokens;
-    int visits = 1;
+    size_t ring_blocks = 0;
     size_t capacity_blocks;
     uint64_t next_request = 1;
     uint64_t next_session = 1;
@@ -28,6 +28,8 @@ struct Engine::Impl {
     struct SessionRecord {
         std::unique_ptr<Session> session;
         std::vector<TokenId> cached_tokens;
+        uint64_t prefix_hash = 0;
+        size_t groups_hashed = 0;
         int active = 0;
     };
     std::map<SequenceId, SessionRecord> sessions;
@@ -37,25 +39,37 @@ struct Engine::Impl {
     std::vector<Sequence*> running;
     std::map<RequestId, std::unique_ptr<Sequence>> sequences;
 
+    static size_t RingBlocksFor(const ModelConfig& config, BlockPool& pool) {
+        if (pool.BlockBytes() == 0) return 0;
+        size_t sliding = 0;
+        for (int l : config.LayerIndices())
+            if (config.LayerIsSliding(l)) ++sliding;
+        if (sliding == 0) return 0;
+        size_t bytes = sliding * 2 * size_t(config.num_key_value_heads) *
+                       size_t(2 * config.sliding_window_size) *
+                       size_t(config.head_dim) * 2;
+        return (bytes + pool.BlockBytes() - 1) / pool.BlockBytes();
+    }
+
     Impl(const ModelConfig& c, IModel& m, ITokenizer& t, SamplerFactory s, BlockPool& p)
         : config(c), model(m), tokenizer(t), make_sampler(std::move(s)), pool(p),
           scheduler(MakeBudget()) {
-        visits = std::max(1, config.NumVisits());
         block_tokens = pool.BlockTokens() > 0 ? pool.BlockTokens() : 64;
+        ring_blocks = RingBlocksFor(c, p);
         capacity_blocks = pool.BlockBytes() == 0 ? SIZE_MAX : pool.FreeBlocks() + pool.UsedBlocks();
     }
 
     StepBudget MakeBudget() {
         StepBudget b;
         b.block_tokens = pool.BlockTokens() > 0 ? pool.BlockTokens() : 64;
-        b.visits = std::max(1, config.NumVisits());
+        b.ring_blocks = int(RingBlocksFor(config, pool));
         return b;
     }
 
     size_t BlocksFor(size_t tokens) const {
         if (tokens == 0) return 0;
         size_t per = (tokens + size_t(block_tokens) - 1) / size_t(block_tokens);
-        return size_t(visits) * per;
+        return ring_blocks + per;
     }
 
     bool HasWork() const { return !waiting.empty() || !running.empty() || !blocked.empty(); }
@@ -124,6 +138,8 @@ struct Engine::Impl {
         full.insert(full.end(), seq->prompt.begin() + seq->prefill_pos, seq->prompt.end());
         seq->prompt = std::move(full);
         rec.cached_tokens.clear();
+        rec.prefix_hash = 0;
+        rec.groups_hashed = 0;
         seq->output.clear();
         seq->prefill_pos = 0;
         seq->state = RequestState::Waiting;
@@ -193,6 +209,18 @@ struct Engine::Impl {
         }
     }
 
+    void AdvanceGroups(SessionRecord& rec) {
+        if (block_tokens <= 0) return;
+        const size_t bt = size_t(block_tokens);
+        while ((rec.groups_hashed + 1) * bt <= rec.cached_tokens.size()) {
+            const TokenId* ids = rec.cached_tokens.data() + rec.groups_hashed * bt;
+            const uint64_t h = HashTokens(rec.prefix_hash, ids, bt);
+            if (!rec.session->cache().OnGroupComplete(h)) break;
+            rec.prefix_hash = h;
+            rec.groups_hashed++;
+        }
+    }
+
     void Execute(Sequence* seq, int chunk) {
         if (seq->state != RequestState::Prefilling && seq->state != RequestState::Decoding) return;
         SessionRecord& rec = sessions[seq->session];
@@ -214,9 +242,12 @@ struct Engine::Impl {
             if (!logits) return;
             seq->prefill_pos += len;
             rec.cached_tokens.insert(rec.cached_tokens.end(), slice.begin(), slice.end());
+            AdvanceGroups(rec);
             if (seq->PromptDone()) {
                 seq->state = RequestState::Decoding;
                 EmitToken(seq, seq->sampler->Sample(*logits));
+            } else {
+                rec.session->cache().Eval();
             }
         } else {
             if (seq->output.empty()) return;
@@ -231,6 +262,9 @@ struct Engine::Impl {
             }
             auto logits = RunForward(seq, slice, need);
             if (!logits) return;
+            // Hash groups before EmitToken: the pending token is not in the KV
+            // slab yet, so a group ending on it must not be consumed early.
+            AdvanceGroups(rec);
             EmitToken(seq, seq->sampler->Sample(*logits));
         }
     }
@@ -311,7 +345,7 @@ struct Engine::Impl {
         seq->params = params;
         seq->sampler = make_sampler(params);
         seq->block_tokens = block_tokens;
-        seq->visits = visits;
+        seq->ring_blocks = int(ring_blocks);
         seq->last_used = step_clock;
         sequences[rid] = std::move(seq);
 

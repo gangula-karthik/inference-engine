@@ -5,9 +5,10 @@ Scheduler::Scheduler(StepBudget budget) : budget_(budget) {}
 
 static size_t BlocksFor(size_t tokens, const StepBudget& b) {
     if (tokens == 0) return 0;
-    if (b.block_tokens <= 0) return size_t(std::max(1, b.visits));
-    size_t per = (tokens + size_t(b.block_tokens) - 1) / size_t(b.block_tokens);
-    return size_t(std::max(1, b.visits)) * per;
+    size_t per = 1;
+    if (b.block_tokens > 0)
+        per = (tokens + size_t(b.block_tokens) - 1) / size_t(b.block_tokens);
+    return size_t(std::max(0, b.ring_blocks)) + per;
 }
 
 Scheduler::Plan Scheduler::PlanStep(std::vector<Sequence*>& running,
@@ -18,17 +19,18 @@ Scheduler::Plan Scheduler::PlanStep(std::vector<Sequence*>& running,
 
     int budget_left = budget_.max_prefill_tokens;
     size_t est_free = free_blocks;
-    size_t v = size_t(std::max(1, budget_.visits));
 
     auto chunk_need = [&](Sequence* seq, int chunk) {
         size_t need = 0;
         if (seq->state == RequestState::Prefilling) {
             if (chunk <= 0) chunk = 1;
-            need += v * ((size_t(chunk) + size_t(budget_.block_tokens) - 1) /
-                             size_t(budget_.block_tokens) +
-                         1);
+            need += (size_t(chunk) + size_t(budget_.block_tokens) - 1) /
+                        size_t(budget_.block_tokens) +
+                    1;
+            if (seq->prefill_pos == 0 && budget_.ring_blocks > 0)
+                need += size_t(budget_.ring_blocks);
         } else if (seq->NeedsBlock()) {
-            need += v;
+            need += 1;
         }
         return need;
     };

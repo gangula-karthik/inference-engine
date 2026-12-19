@@ -152,17 +152,20 @@ mx::array BF16Array(const std::vector<float>& v, mx::Shape shape) {
 // ---------------- mock cache ----------------
 
 // CacheView stand-in: K/V history is the concatenation of everything appended
-// per visit; Offset is the history length before the current append; conv
-// states are keyed by (visit, idx) and lazily start empty.
+// per visit in [b, n_kv, T, head_dim] layout; Offset is the history length
+// before the current append; conv states are keyed by (visit, idx) and lazily
+// start empty.
 class MockCache : public CacheView {
  public:
   KvPair Append(int visit, const mx::array& k, const mx::array& v) override {
+    mx::array kt = mx::transpose(k, {0, 2, 1, 3});
+    mx::array vt = mx::transpose(v, {0, 2, 1, 3});
     auto it = kv_.find(visit);
     if (it == kv_.end()) {
-      it = kv_.emplace(visit, std::make_pair(k, v)).first;
+      it = kv_.emplace(visit, std::make_pair(kt, vt)).first;
     } else {
-      it->second.first = mx::concatenate({it->second.first, k}, 1);
-      it->second.second = mx::concatenate({it->second.second, v}, 1);
+      it->second.first = mx::concatenate({it->second.first, kt}, 2);
+      it->second.second = mx::concatenate({it->second.second, vt}, 2);
       it->second.first.eval();
       it->second.second.eval();
     }
@@ -171,7 +174,7 @@ class MockCache : public CacheView {
 
   int Offset(int visit) const override {
     auto it = kv_.find(visit);
-    return it == kv_.end() ? 0 : static_cast<int>(it->second.first.shape(1));
+    return it == kv_.end() ? 0 : static_cast<int>(it->second.first.shape(2));
   }
 
   mx::array& ConvState(int visit, int idx) override {

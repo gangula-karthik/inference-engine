@@ -7,7 +7,7 @@ struct StepBudget {
     int max_sequences = 8;
     int max_prefill_tokens = 128;
     int block_tokens = 64;
-    int visits = 1;
+    int ring_blocks = 0;
     int block_reserve = 1;
     int block_margin = 1;
 };
