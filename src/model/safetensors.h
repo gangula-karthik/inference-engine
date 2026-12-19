@@ -19,6 +19,7 @@ public:
     const TensorMeta* Find(const std::string& name) const;
     const uint8_t* Data(const std::string& name) const;
     const std::map<std::string, TensorMeta>& Tensors() const;
+    uint64_t data_begin() const;
 
 private:
     struct Impl;
@@ -31,8 +32,13 @@ public:
     const TensorMeta* Find(const std::string& name) const;
     const uint8_t* Data(const std::string& name) const;
     std::vector<std::string> Names() const;
+    size_t FileCount() const;
+    size_t FileOf(const std::string& name) const;
+    const std::string& FilePath(size_t file) const;
+    uint64_t DataBegin(size_t file) const;
 
 private:
     std::vector<SafetensorsFile> files_;
+    std::vector<std::string> paths_;
     std::map<std::string, size_t> index_;
 };

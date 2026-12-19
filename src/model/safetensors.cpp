@@ -127,8 +127,13 @@ const std::map<std::string, TensorMeta>& SafetensorsFile::Tensors() const {
   return impl_ ? impl_->tensors : empty;
 }
 
+uint64_t SafetensorsFile::data_begin() const {
+  return impl_ ? impl_->data_begin : 0;
+}
+
 bool SafetensorsArchive::Open(const std::string& dir) {
   files_.clear();
+  paths_.clear();
   index_.clear();
 
   const std::string index_path = dir + "/model.safetensors.index.json";
@@ -162,6 +167,7 @@ bool SafetensorsArchive::Open(const std::string& dir) {
       SafetensorsFile file;
       if (!file.Open(dir + "/" + shard)) {
         files_.clear();
+        paths_.clear();
         index_.clear();
         return false;
       }
@@ -169,12 +175,14 @@ bool SafetensorsArchive::Open(const std::string& dir) {
       for (const auto& [name, _] : names) {
         if (file.Find(name) == nullptr) {
           files_.clear();
+          paths_.clear();
           index_.clear();
           return false;
         }
         index_[name] = file_idx;
       }
       files_.push_back(std::move(file));
+      paths_.push_back(dir + "/" + shard);
     }
     return true;
   }
@@ -187,6 +195,7 @@ bool SafetensorsArchive::Open(const std::string& dir) {
     index_[name] = 0;
   }
   files_.push_back(std::move(file));
+  paths_.push_back(dir + "/model.safetensors");
   return !index_.empty();
 }
 
@@ -213,4 +222,21 @@ std::vector<std::string> SafetensorsArchive::Names() const {
     names.push_back(name);
   }
   return names;
+}
+
+size_t SafetensorsArchive::FileCount() const {
+  return files_.size();
+}
+
+size_t SafetensorsArchive::FileOf(const std::string& name) const {
+  auto it = index_.find(name);
+  return it == index_.end() ? files_.size() : it->second;
+}
+
+const std::string& SafetensorsArchive::FilePath(size_t file) const {
+  return paths_[file];
+}
+
+uint64_t SafetensorsArchive::DataBegin(size_t file) const {
+  return files_[file].data_begin();
 }

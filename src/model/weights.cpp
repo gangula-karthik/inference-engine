@@ -6,7 +6,12 @@
 #include <stdexcept>
 #include <utility>
 
+#include <Foundation/Foundation.hpp>
+#include <Metal/Metal.hpp>
+
 #include "core/model_config.h"
+#include "mlx/backend/metal/allocator.h"
+#include "mlx/backend/metal/device.h"
 #include "model/dequant.h"
 
 namespace {
@@ -47,6 +52,7 @@ std::string ReplaceAll(std::string s, const std::string& from, const std::string
 }
 
 using ArchivePtr = std::shared_ptr<SafetensorsArchive>;
+using Preloaded = const std::map<std::string, mx::array>*;
 
 // Metal-backed ops read through naturally-aligned pointers only; a tensor
 // whose mmap'd bytes sit at a misaligned offset gets a lazily-made aligned
@@ -69,7 +75,12 @@ mx::array MakeArrayFromBytes(const ArchivePtr& archive, const uint8_t* data,
   return mx::array(copy.get(), shape, dtype, [keep](void*) {});
 }
 
-mx::array MakeArray(const ArchivePtr& archive, const std::string& name) {
+mx::array MakeArray(const ArchivePtr& archive, Preloaded preloaded,
+                    const std::string& name) {
+  if (preloaded != nullptr) {
+    auto it = preloaded->find(name);
+    if (it != preloaded->end()) return it->second;
+  }
   const TensorMeta* meta = archive->Find(name);
   if (meta == nullptr) throw std::runtime_error("missing tensor: " + name);
   mx::Dtype dtype = DtypeFromSafetensors(name, meta->dtype);
@@ -79,8 +90,19 @@ mx::array MakeArray(const ArchivePtr& archive, const std::string& name) {
 }
 
 // Contiguous slice of leading rows (dim 0), zero-copy when aligned.
-mx::array MakeRowSlice(const ArchivePtr& archive, const std::string& name,
-                       size_t row_start, size_t row_count) {
+mx::array MakeRowSlice(const ArchivePtr& archive, Preloaded preloaded,
+                       const std::string& name, size_t row_start,
+                       size_t row_count) {
+  if (preloaded != nullptr) {
+    auto it = preloaded->find(name);
+    if (it != preloaded->end()) {
+      mx::Shape start(it->second.ndim(), 0);
+      mx::Shape stop = it->second.shape();
+      start[0] = static_cast<int>(row_start);
+      stop[0] = static_cast<int>(row_start + row_count);
+      return mx::slice(it->second, start, stop);
+    }
+  }
   const TensorMeta* meta = archive->Find(name);
   if (meta == nullptr) throw std::runtime_error("missing tensor: " + name);
   mx::Dtype dtype = DtypeFromSafetensors(name, meta->dtype);
@@ -166,14 +188,15 @@ std::string RenameVision(std::string sub) {
 void AddLayerTensors(const ArchivePtr& archive, const ModelConfig& cfg, int idx,
                      const std::map<std::string, std::string>& d,
                      std::map<std::string, mx::array>& out,
-                     std::map<std::string, std::string>& aliases) {
+                     std::map<std::string, std::string>& aliases,
+                     Preloaded preloaded) {
   const AttnSizes sz(cfg);
   const std::string base = "language_model.model.layers." + std::to_string(idx) + ".";
   const std::string a = base + "self_attn.";
   auto has = [&d](const std::string& k) { return d.count(k) > 0; };
-  auto get = [&archive, &d](const std::string& k) { return MakeArray(archive, d.at(k)); };
-  auto add = [&archive, &out, &aliases, &d](const std::string& target, const std::string& src) {
-    Put(out, target, MakeArray(archive, d.at(src)));
+  auto get = [&archive, &d, preloaded](const std::string& k) { return MakeArray(archive, preloaded, d.at(k)); };
+  auto add = [&archive, &out, &aliases, &d, preloaded](const std::string& target, const std::string& src) {
+    Put(out, target, MakeArray(archive, preloaded, d.at(src)));
     aliases[d.at(src)] = target;
   };
 
@@ -190,7 +213,7 @@ void AddLayerTensors(const ArchivePtr& archive, const ModelConfig& cfg, int idx,
         if (start + static_cast<size_t>(size) > total) {
           throw std::runtime_error("row split overflow: " + src);
         }
-        Put(out, name + "." + suffix, MakeRowSlice(archive, orig, start, size));
+        Put(out, name + "." + suffix, MakeRowSlice(archive, preloaded, orig, start, size));
         start += size;
       }
       if (start != total) throw std::runtime_error("row split mismatch: " + src);
@@ -281,7 +304,7 @@ void AddLayerTensors(const ArchivePtr& archive, const ModelConfig& cfg, int idx,
 std::map<std::string, mx::array> FromOmlx(
     const ArchivePtr& archive, const ModelConfig& cfg,
     const std::vector<std::string>& names,
-    std::map<std::string, std::string>& aliases) {
+    std::map<std::string, std::string>& aliases, Preloaded preloaded) {
   std::map<std::string, mx::array> out;
   std::map<int, std::map<std::string, std::string>> layers;
   std::map<int, std::string> messages;
@@ -297,35 +320,35 @@ std::map<std::string, mx::array> FromOmlx(
       std::string sub = key.substr(std::string("vision_tower.").size());
       if (StartsWith(sub, "backbone.")) sub = sub.substr(std::string("backbone.").size());
       std::string target = "vision_tower." + RenameVision(sub);
-      Put(out, target, MakeArray(archive, key));
+      Put(out, target, MakeArray(archive, preloaded, key));
       aliases[key] = target;
     } else if (StartsWith(key, "lm_head.")) {
       std::string target = "language_model." + key;
-      Put(out, target, MakeArray(archive, key));
+      Put(out, target, MakeArray(archive, preloaded, key));
       aliases[key] = target;
     } else if (StartsWith(key, "model.embed.")) {
       std::string target =
           "language_model.model.embed_tokens." + key.substr(std::string("model.embed.").size());
-      Put(out, target, MakeArray(archive, key));
+      Put(out, target, MakeArray(archive, preloaded, key));
       aliases[key] = target;
     } else if (key == "model.final_input.query") {
       Put(out, "language_model.model.final_input.query",
-          mx::reshape(MakeArray(archive, key), {cfg.hidden_size}));
+          mx::reshape(MakeArray(archive, preloaded, key), {cfg.hidden_size}));
     } else {
       std::string target = "language_model." + key;
-      Put(out, target, MakeArray(archive, key));
+      Put(out, target, MakeArray(archive, preloaded, key));
       aliases[key] = target;
     }
   }
 
   for (const auto& [idx, d] : layers) {
-    AddLayerTensors(archive, cfg, idx, d, out, aliases);
+    AddLayerTensors(archive, cfg, idx, d, out, aliases, preloaded);
     auto it = d.find("loop_message.query");
     if (it != d.end()) messages[idx] = it->second;
   }
   if (!messages.empty()) {
     std::vector<mx::array> queries;
-    for (const auto& [idx, orig] : messages) queries.push_back(MakeArray(archive, orig));
+    for (const auto& [idx, orig] : messages) queries.push_back(MakeArray(archive, preloaded, orig));
     Put(out, "language_model.model.message_queries", mx::stack(queries));
   }
   return out;
@@ -364,6 +387,87 @@ void InferQuantization(const ModelConfig& cfg,
   }
 }
 
+struct ResidentTensor {
+  mx::allocator::Buffer buffer;
+  const TensorMeta* meta;
+};
+
+// Reads tensors straight from disk into MLX-owned Metal buffers with a Metal
+// IO command queue, so weights are resident before the first forward pass
+// instead of faulting mmap pages in mid-decode. Returns false when Metal IO is
+// unavailable or a load fails; the caller then falls back to the mmap path.
+bool LoadResident(SafetensorsArchive& archive,
+                  const std::vector<std::string>& names,
+                  std::map<std::string, mx::array>& out) {
+  auto pool = mx::metal::new_scoped_memory_pool();
+  MTL::Device* device = mx::metal::device(mx::Device::gpu).mtl_device();
+  NS::Error* error = nullptr;
+  auto descriptor = NS::TransferPtr(MTL::IOCommandQueueDescriptor::alloc()->init());
+  descriptor->setMaxCommandBufferCount(8);
+  descriptor->setPriority(MTL::IOPriorityHigh);
+  descriptor->setType(MTL::IOCommandQueueTypeConcurrent);
+  auto queue = NS::TransferPtr(device->newIOCommandQueue(descriptor.get(), &error));
+  if (queue.get() == nullptr) return false;
+
+  std::map<size_t, std::vector<std::string>> by_file;
+  for (const auto& name : names) {
+    if (StartsWith(name, "mtp.") || StartsWith(name, "model.mtp.")) continue;
+    size_t file = archive.FileOf(name);
+    if (file < archive.FileCount()) by_file[file].push_back(name);
+  }
+
+  std::map<std::string, ResidentTensor> loaded;
+  auto fail = [&loaded]() {
+    for (auto& [_, entry] : loaded) mx::allocator::allocator().free(entry.buffer);
+    return false;
+  };
+
+  std::vector<NS::SharedPtr<MTL::IOCommandBuffer>> in_flight;
+  auto drain = [&](bool all) {
+    while (!in_flight.empty() && (all || in_flight.size() >= 8)) {
+      in_flight.front()->waitUntilCompleted();
+      if (in_flight.front()->status() != MTL::IOStatusComplete) return false;
+      in_flight.erase(in_flight.begin());
+    }
+    return true;
+  };
+
+  for (const auto& [file, file_names] : by_file) {
+    auto handle = NS::TransferPtr(device->newIOHandle(
+        NS::URL::fileURLWithPath(NS::String::string(
+            archive.FilePath(file).c_str(), NS::UTF8StringEncoding)),
+        &error));
+    if (handle.get() == nullptr) return fail();
+    uint64_t base = archive.DataBegin(file);
+    auto commands = NS::RetainPtr(queue->commandBuffer());
+    for (const auto& name : file_names) {
+      const TensorMeta* meta = archive.Find(name);
+      size_t count = 1;
+      for (size_t d : meta->shape) count *= d;
+      size_t nbytes = count * DtypeFromSafetensors(name, meta->dtype).size();
+      mx::allocator::Buffer buffer = mx::allocator::allocator().malloc(nbytes);
+      loaded.insert_or_assign(name, ResidentTensor{buffer, meta});
+      if (nbytes == 0) continue;
+      commands->loadBuffer(static_cast<MTL::Buffer*>(buffer.ptr()), 0, nbytes,
+                           handle.get(), base + meta->data_offsets.first);
+    }
+    commands->commit();
+    in_flight.push_back(commands);
+    if (!drain(false)) return fail();
+  }
+  if (!drain(true)) return fail();
+
+  for (const auto& [name, entry] : loaded) {
+    mx::Shape shape(entry.meta->shape.begin(), entry.meta->shape.end());
+    out.emplace(name, mx::array(
+        mx::allocator::Data(entry.buffer, [](mx::allocator::Buffer b) {
+          mx::allocator::allocator().free(b);
+        }),
+        shape, DtypeFromSafetensors(name, entry.meta->dtype)));
+  }
+  return true;
+}
+
 }  // namespace
 
 Weights Weights::Load(const std::string& model_dir) {
@@ -375,8 +479,12 @@ Weights Weights::Load(const std::string& model_dir) {
   w.archive_ = archive;
   const ModelConfig cfg = ModelConfig::Load(model_dir + "/config.json");
   const auto names = archive->Names();
+  std::map<std::string, mx::array> resident;
+  LoadResident(*archive, names, resident);
+  const std::map<std::string, mx::array>* preloaded =
+      resident.empty() ? nullptr : &resident;
   if (IsOmlxLayout(names)) {
-    w.tensors_ = FromOmlx(archive, cfg, names, w.aliases_);
+    w.tensors_ = FromOmlx(archive, cfg, names, w.aliases_, preloaded);
     for (const auto& n : names) {
       if (!StartsWith(n, "mtp.") && !StartsWith(n, "model.mtp.")) {
         w.origins_.insert(n);
@@ -384,7 +492,7 @@ Weights Weights::Load(const std::string& model_dir) {
     }
   } else {
     for (const auto& n : names) {
-      w.tensors_.insert_or_assign(n, MakeArray(archive, n));
+      w.tensors_.insert_or_assign(n, MakeArray(archive, preloaded, n));
     }
   }
   InferQuantization(cfg, w.tensors_, w.quants_);

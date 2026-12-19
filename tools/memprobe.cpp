@@ -35,9 +35,12 @@ int main(int argc, char** argv) {
     std::string model_dir = argc > 1 ? argv[1] : "models/Inkling-2-Mini-MLX-4bit";
     int decode_steps = argc > 2 ? std::atoi(argv[2]) : 20;
 
+    auto t_load0 = std::chrono::steady_clock::now();
     auto config = ModelConfig::Load(model_dir + "/config.json");
     auto weights = Weights::Load(model_dir);
     auto model = std::make_unique<InklingModel>(config, std::move(weights));
+    auto t_load1 = std::chrono::steady_clock::now();
+    std::printf("weights load: %.2f s\n", Secs(t_load0, t_load1));
 
     size_t block_bytes = 2 * config.num_key_value_heads * config.head_dim * 64 * 2;
     size_t total_blocks = (12ull << 30) / block_bytes;
