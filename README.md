@@ -30,7 +30,7 @@ token limit.
 
 ## Requirements and Constraints
 
-**Goal:** Build an Apple Silicon inference engine from scratch for Inkling-2-Mini (24-layer looped MoE, 128 experts with top-8 routing, 21.5 GiB quantized) on a 48 GB M4 Max (40-core GPU, 546 GB/s, no CUDA). It serves up to 8 concurrent CLI users and differentiates on four guarantees: bounded tail latency (`p99 ITL ≤ 250 ms`), swap-free memory safety (`≤ 36 GiB` wired GPU cap), exact batched correctness, and live CLI telemetry.
+**Goal:** Build an Apple Silicon inference engine from scratch for Inkling-2-Mini (24-layer looped MoE, 128 experts with top-8 routing, 16.1 GiB 4-bit checkpoint) on a 48 GB M4 Max (40-core GPU, 546 GB/s, no CUDA). It serves up to 8 concurrent CLI users and differentiates on four guarantees: bounded tail latency (`p99 ITL ≤ 250 ms`), swap-free memory safety (`≤ 36 GiB` wired GPU cap), exact batched correctness, and live CLI telemetry.
 
 **Candidate:** How many users does the engine serve, and must latency stay bounded under mixed prefill and decode load?
 
@@ -76,7 +76,7 @@ token limit.
 ### Non-functional requirements
 
 - **Tail latency (headline): p99 ITL ≤ 250 ms while another user prefills.** Each prefill token takes ~1.6 ms (9.6 GFLOP at ~6 TFLOPS sustained), and an 8-user decode step takes ~31 ms. One 128-token chunk takes `128 × 1.6 + 31 ≈ 236 ms`, preventing multi-second decode freezes.
-- **Memory: ≤ 36 GiB wired GPU memory, zero swap.** macOS caps GPU-wired memory at ~75% of 48 GiB. The budget allocates 21.5 GiB to weights, ≤ 4 GiB to bounded activations and tiled prefill peak, and 10.5 GiB to the KV pool (1.16 GiB/seq at 32K tokens; 288 MiB at 4K).
+- **Memory: ≤ 36 GiB wired GPU memory, zero swap.** macOS caps GPU-wired memory at ~75% of 48 GiB. The budget allocates 15.5 GiB to the text weights (resident packed; the vision tower is not loaded), ≤ 4 GiB to bounded activations and tiled prefill peak, and 12 GiB to the KV pool (~1.3 GiB/seq at 32K tokens: 320 MiB of sliding-window rings plus a 1 GiB global slab).
 - **Concurrency: 8 active sequences.** Memory fits 9 sequences at full 32K context (`10.5 ÷ 1.16`), and the decode speed target holds up to 12. Users beyond 8 wait in the queue.
 - **Decode speed: ≥ 25 tokens/s per user at 8 users.** Each step reads 3.9 GB of shared weights plus ~40% of experts (`1 − (1 − 8/128)⁸`), totaling 17.1 GB/step. At 546 GB/s, the hardware ceiling is 32 tokens/s per user.
 - **Aggregate throughput: ≥ 200 tokens/s at 8 users.** `8 × 25 = 200 tokens/s`, against a 255 tokens/s ceiling (`2.8×` the 92 tokens/s single-user ceiling, below a dense model's ~8× because each user activates different experts).
@@ -131,7 +131,7 @@ Each pattern below exists because it removed a concrete pain — nondeterministi
 - **Factory + dependency injection — `SamplerFactory`** (`src/runtime/engine.h`): the engine never knows which sampler it gets. `main.cpp` wires the real one; the test rig injects a `FakeSampler`. This seam is what makes deterministic engine tests possible.
 - **Facade — `Submit` / `Poll` / `Step`** (`src/runtime/engine.h`): the whole runtime — scheduler, preemption, KV pooling, sampling — sits behind three calls.
 - **Adapter** — three of them: `oai_api.cpp` maps engine token events to OpenAI JSON and SSE, `repl.cpp` maps them to the terminal, and `FromOmlx` in `weights.cpp` maps the oMLX checkpoint layout onto the engine's canonical tensor names. The CLI and server being thin adapters over one engine is a hard requirement, so this pattern is load-bearing.
-- **Object pool — `BlockPool`** (`src/cache/block_pool.h`): the paged KV cache is a fixed budget of 64-token blocks with allocation, copy-on-write prefix sharing, and eviction/preemption.
+- **Object pool — `BlockPool`** (`src/cache/block_pool.h`): the KV admission budget as a fixed count of 2 MiB blocks (64 tokens of K and V across the 8 global visits). Each session is charged for its sliding-window rings and for its global slab's real capacity, so admission, eviction, and preemption see the bytes actually allocated.
 - **Lazy initialization — `Weights::Get()`** (`src/model/weights.cpp`): quantized tensors dequantize on first access and the result is cached; `Raw()` hands out the packed form for the per-expert MoE path. Packed bytes are DMA-read into resident Metal buffers at startup (Metal IO command queue, with an mmap fallback); the dequantized forms materialize only on use.
 - **Pimpl — `Engine::Impl`** (`src/runtime/engine.h`): scheduler and session internals stay out of the public header.
 - **Composition root — `main.cpp`**: the only place that knows all concrete types. Everything else depends on the `IModel`, `ITokenizer`, and `ISampler` abstractions (dependency inversion). `SharedGpuStream` is a single GPU stream adopted process-wide — a de-facto singleton that exists because MLX command encoders are thread-local off the main thread.
@@ -149,18 +149,31 @@ Each pattern below exists because it removed a concrete pain — nondeterministi
   *Choice:* Continuous batching with 128-token chunks. One step takes ~236 ms, meeting the `p99 ITL ≤ 250 ms` target.
 - **Split the KV cache into local ring buffers and a global paged CoW pool.**
   *Options:* 1024-position local rings plus global paged blocks with copy-on-write vs. contiguous growing tensors per sequence.
-  *Choice:* The hybrid KV cache. It cuts 32K-token KV from ~6 GiB to 1.16 GiB per user and stores shared prefixes once across concurrent users.
+  *Choice:* The hybrid KV cache. It cuts 32K-token KV from ~6 GiB to ~1.3 GiB per user (320 MiB of rings plus a 1 GiB global slab). Cross-user prefix sharing is not implemented: it would need a paged attention kernel that reads shared blocks in place.
 - **Enforce a hard 36 GiB admission guard and tiled prefill peak bounding.**
   *Options:* Hard admission checks plus tiled prefill vs. unbounded allocation. Unbounded allocation triggers macOS swap and lets peak activations evict KV blocks on long relative-attention prompts.
   *Choice:* Admission guard plus tiled prefill. It keeps peak activations at ≤ 4 GiB and guarantees zero swap.
+- **Run MoE experts through the fused quantized gather kernel.**
+  *Options:* Dequantize each routed expert per call and matmul in bf16 (the first version: a CPU sync to group routes, ~57K small dispatches per token, and a bf16 weight round-trip) vs. `mx::gather_qmm` over packed nvfp4/mxfp8 experts.
+  *Choice:* `gather_qmm`, called exactly as the reference's `SwitchGLU` does (routes sorted by expert once there are ≥ 64, nvfp4 per-expert scale passed as `2688 × weight_scale_2`). One expert projection is bit-identical to the reference's. Decode went from ~1.1 to ~14 tok/s.
+- **Keep every quantized weight packed.**
+  *Options:* Dequantize attention projections, the embedding and `lm_head` once into resident bf16 (+3.1 GB, and decode reads bf16 bytes) vs. `quantized_matmul` on the packed 4-bit weights and dequantizing only gathered embedding rows.
+  *Choice:* Packed. Peak memory dropped from 23.5 to 17.2 GB and decode roughly doubled again (~16 → ~31 tok/s).
+- **Pack a step's sequences into one forward pass.**
+  *Options:* Run each sequence's forward separately vs. pack all of a step's tokens into one `(1, N)` batch.
+  *Choice:* Packed. Projections, norms, MoE and `lm_head` run once over all rows; only attention (each sequence's own KV) and short-conv state are split per sequence. At 8 sequences a step costs 0.16 s vs. 0.31 s one at a time.
 - **Retain KV across turns and expose live CLI telemetry.**
   *Options:* Per-user KV retention with LRU eviction plus live CLI metrics vs. re-prefilling history and inspecting debug logs.
-  *Choice:* Retention plus telemetry. Repeat-turn TTFT stays under 1 s, and users see cache hit rate, memory headroom, and ITL directly.
+  *Choice:* Retention plus telemetry. Clients send the whole conversation; the engine keeps whatever prefix of it a session already holds in KV (for the stateless HTTP API, it continues the idle session holding the longest prefix). Because a resent reply rarely matches the generated tokens (the API strips the thinking section), each prompt end is checkpointed: the cache can roll back to it, so the previous prompt's K/V stays reusable. Repeat-turn TTFT measured 0.40 s.
 
 ## Validation Against the Reference Implementation
 
 - **Loader equivalence.** Decode output tokens are bit-identical across all three weight-loading stages (mmap, per-tensor Metal IO, coalesced Metal IO): the first decode tokens are 200008, 371, 150409 in every configuration. The loader changes are pure I/O restructuring with no numerical effect on the model.
-- **Cache restructure equivalence.** The same token sequence (all 64 decode steps) is bit-identical before and after the KV-cache restructuring: head-major layout, ring buffers, strided slabs, and superblock snapshots change only how bytes are stored and moved, not the arithmetic.
+- **Cache restructure equivalence.** The same token sequence (all 64 decode steps) is bit-identical before and after the KV-cache restructuring: head-major layout, ring buffers, and strided slabs change only how bytes are stored and moved, not the arithmetic. A 2,604-token greedy run (40 output tokens) also matched the pre-restructure engine, which covers ring compaction and slab growth.
+- **Sliding window during chunked prefill.** Each query in a prefill chunk must see the 1,023 keys before it, as mlx-lm's `RotatingKVCache` provides (it returns `window − 1 + L` keys for an L-token chunk). The engine used to cut every sliding visit to exactly 1,024 keys, so once the context passed 1,024 tokens the early queries of each 128-token chunk lost up to 127 keys. Fixed; on a 2,604-token prompt the last-position logits against the reference (`tools/parity_probe`, `tests/oracle/probe_window.py`) went from max |Δlogit| 1.04 / mean 0.22 to 0.64 / 0.12, with the same top token. The remaining gap is above the 0.25 target and does not come from chunking (2,048-token chunks, the reference's own size, give 0.82), so another long-context divergence is still open. The reference's own fast path and plain path (`INKLING2_FAST_DECODE=0`) differ from each other by 0.56 on this prompt and by 0.95 on the 23-token golden prompt, so a 0.25 tolerance is tighter than the reference's internal variation.
+- **MoE through `gather_qmm`.** One nvfp4 expert projection matches the reference's `ScaledQuantizedSwitchLinear` exactly (max difference 0.0); the old dequantize-then-matmul path was off by up to 0.03. Against the reference's plain path, the 23-token golden logits moved from max |Δlogit| 0.96 / mean 0.17 to 0.37 / 0.06. Packed quantized linears afterwards: 0.57 / 0.13 on the golden prompt and 0.74 / 0.09 on the 2,604-token prompt, all with the reference's top token.
+- **Checkpoint rollback.** Prefill 2,000 tokens, checkpoint, decode 40 tokens, roll back, prefill the rest: the final logits are bit-identical to the same chunking without the detour (`parity_probe ... 2000 40` vs. `2000 0`).
+- **Batch parity is not exact.** Packing sequences changes matmul shapes, so MLX picks different kernels and rounding: `tools/batch_probe` measures max |Δlogit| ≈ 0.4–0.5 per decode step between packed and one-at-a-time runs, growing as the two caches drift (up to 1.8 over 8 steps), with the same argmax on all but one of 64 sequence-steps.
 
 ## Benchmarks
 
@@ -183,7 +196,7 @@ The loader went through three measured stages:
 
 1. **mmap.** Tensors were mmap'd and wrapped with Metal's `newBufferWithBytesNoCopy`. The "load" moved zero bytes: the full 16 GiB was deferred into page faults served one at a time during the first forward pass, so the first prefill paid the entire I/O cost. The 1.13 s "warm load" was an illusion — no bytes moved, and the cost was hiding in prefill. That is why the table reports load + prefill to first token rather than load time alone.
 2. **Per-tensor Metal IO** (`be59b0e`). MLX's own `mx::load` with `Load::eval_gpu` throws "Not implemented" on Metal, so there was no off-the-shelf fast path. A custom loader on a high-priority concurrent `MTL::IOCommandQueue`, with one `MTL::IOFileHandle` per shard, issues one `loadBuffer` per tensor into MLX-allocator `StorageModeShared` buffers (built via the `array(allocator::Data, shape, dtype)` constructor). Weights became resident before the first forward pass; the safetensors module stays MLX-free, and the mmap path remains as a fallback.
-3. **Coalesced per-shard reads** (`d533096`). Coalescing contiguous tensors reduces 1,627 per-tensor `loadBuffer` commands to ~18 chunked reads across the 4 shards, trimming ~0.3–0.5 s of command overhead while remaining bounded by SSD and page-cache bandwidth (2.27 s cold at ~7 GB/s; 0.55 s when the full 16 GiB sits warm in the OS page cache). Each shard streams into a single MLX pool buffer in 1 GiB chunks because `MTLIOCommandBuffer::loadBuffer` (like macOS `pread`) rejects single reads above `INT_MAX` (`2^31 - 1` bytes, failing silently with `IOStatusError` unless checked). Aligned tensors are zero-copy views of the shard buffer (mirroring MLX's `unsafe_weak_copy`; a no-op deleter keeps the shard alive, and interior pointers are never returned to the allocator pool). The ~626 misaligned small tensors (<16 KB) get an aligned pool-buffer copy.
+3. **Coalesced per-shard reads** (`d533096`). Coalescing contiguous tensors reduces 1,627 per-tensor `loadBuffer` commands to ~18 chunked reads across the 4 shards, trimming ~0.3–0.5 s of command overhead while remaining bounded by SSD and page-cache bandwidth (2.27 s cold at ~7 GB/s; 0.55 s when the full 16 GiB sits warm in the OS page cache). Each shard streams into a single MLX pool buffer in 1 GiB chunks because `MTLIOCommandBuffer::loadBuffer` (like macOS `pread`) rejects single reads above `INT_MAX` (`2^31 - 1` bytes, failing silently with `IOStatusError` unless checked). Aligned tensors are zero-copy views of the shard buffer (mirroring MLX's `unsafe_weak_copy`; a no-op deleter keeps the shard alive, and interior pointers are never returned to the allocator pool). Any tensor whose offset is not suitably aligned gets an aligned pool-buffer copy. Later, each shard's tensors were grouped into runs split at gaps over 16 MiB, and the vision tower is no longer loaded (the engine is text-only; its 0.59 GiB sits interleaved in the last shard), cutting resident weights from 17.27 to 16.67 GB.
 
 The decode gain from stage 2 to 3 (0.9 → 1.1 tok/s) is allocator behavior, not I/O: 1,627 small pool allocations became 4 page-aligned ones. It costs ~0.6 GB of peak memory for the pool buffers. Cold load now sits at the SSD's sequential floor (~7 GB/s over 16 GiB), so no code change will make it materially faster; the real wins were warm-case throughput and moving cost out of the first user request. Decode output is bit-identical across all three stages, so the loader changes are pure I/O restructuring.
 
@@ -191,7 +204,7 @@ The decode gain from stage 2 to 3 (0.9 → 1.1 tok/s) is allocator behavior, not
 
 ### KV cache
 
-The cache went from one `[B, T, n_kv*head_dim]` tensor per visit (grown by `concatenate`, re-sliced and transposed on every attention) to head-major `[B, n_kv, cap, head_dim]` buffers: 40 sliding-window visits write fixed double-size ring buffers in place, and the 8 global visits share one strided slab grown geometrically. A flat superblock pool (2 MiB blocks covering all 8 global visits × 64 tokens) backs copy-on-write prefix snapshots, indexed by a CPU rolling hash over token IDs instead of a GPU hash of KV bytes.
+The cache went from one `[B, T, n_kv*head_dim]` tensor per visit (grown by `concatenate`, re-sliced and transposed on every attention) to head-major `[B, n_kv, cap, head_dim]` buffers: 40 sliding-window visits write fixed double-size ring buffers in place, and the 8 global visits share one strided slab that grows in 64-token steps. Every 64-token step of slab capacity is charged one 2 MiB block from the pool, and the rings are charged up front, so the pool's count matches the bytes the cache holds.
 
 | Metric (memprobe, paired runs) | Before | After |
 |---|---|---|
@@ -211,8 +224,29 @@ What changed and what didn't:
 
 - **Decode doubled.** The old cache paid 96 forced `.eval()` syncs and an O(N²) history re-concatenation per token; both are gone. In the direct decode loop the step time is flat at ~0.50 s and no longer grows with context, which is what shows up as the improved p99 under the server.
 - **Long-context prefill is unchanged.** Prefill runs ~50 ms/token before and after: it is compute-bound in the 48 layer visits and 128-expert MoE routing, not in KV management. The earlier projection that the re-concatenation dominated prefill was wrong — it was a per-decode-token tax.
-- **Prefix reuse dedups memory, not compute.** Identical 64-token groups now hit the hash index and share superblocks (verified in a two-session smoke test: both sessions retain the same blocks and produce identical output). But a new session still replays the full prefix, because the sliding-window rings and conv states cannot be restored from superblocks without recomputing them. Repeat-turn TTFT therefore stays at full prefill cost for fresh sessions; same-session turns already prefill only the delta.
+- **No cross-session prefix reuse.** A first version copied each 64-token group of global KV into hashed "superblock" snapshots for copy-on-write sharing. Nothing ever read them back: each session still attended over its own slab, so the snapshots doubled global KV memory and added a GPU sync every 64 tokens. Meanwhile the pool counted the snapshots but not the slab, which grew geometrically up to 4× its contents, so admission undercounted real KV memory by about 2×. The snapshots and hash index are removed and the slab is charged directly. Same-session turns still prefill only the new tokens; a new session with an identical prefix prefills it in full.
 - **Rings are double-buffered, not modulo.** A true modulo ring scrambles slot order, and softmax reduction over scrambled slots permutes floating-point additions — output would drift from the reference. The double buffer (320 MiB per user) keeps chronological order, so decode stays bit-identical.
+
+### Decode path
+
+After the MoE, packed-weight and batching changes (memprobe, 23-token prompt, paired runs; decode output identical across each change):
+
+| Change | Prefill | Decode | Peak memory |
+|---|---|---|---|
+| Before (dequantized MoE) | 6.1 s | 1.05–1.20 tok/s | 24.49 GB |
+| MoE via `gather_qmm` | 1.4 s | 13.2–14.7 tok/s | 24.12 GB |
+| + last-row `lm_head`, in-cache sink row, GPU sampling, compiled elementwise ops | 1.4 s | 16–21 tok/s | 24.12 GB |
+| + vision tower not loaded | 1.2 s | 16–17 tok/s | 23.52 GB |
+| + packed quantized attention, embedding and `lm_head` | 0.5 s | 30.6–32.2 tok/s | 17.17 GB |
+
+| Metric (server, `scripts/bench_cache.py`) | After KV restructure | Now |
+|---|---|---|
+| TTFT, 310 / 1151 / 4537-token prompt | 17.2 / 56.5 / 234.3 s | 1.47 / 4.09 / 16.75 s |
+| Decode ITL mean / p99 at 4537-token context | 0.595 / 1.274 s | 0.042 / 0.335 s |
+| Repeat turn (conversation resent), TTFT | full re-prefill | 0.40 s |
+| 4 concurrent requests, wall time | 154.1 s | 8.56 s |
+
+At 8 concurrent decodes a packed step takes 0.16 s (`tools/batch_probe`): ~49 tok/s aggregate, ~6 tok/s per user, short of the 25 tok/s target. Attention and short convolutions still run once per sequence, so dispatch count grows with the batch; batching decode attention across sequences is the next step.
 
 ## What I Skipped and Why
 

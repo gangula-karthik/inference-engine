@@ -1,4 +1,5 @@
 #include <doctest/doctest.h>
+#include <algorithm>
 #include <map>
 #include <set>
 #include "cache/block_pool.h"
@@ -32,6 +33,12 @@ public:
         std::vector<float> logits(kVocab, 0.0f);
         logits[size_t(next)] = 1.0f;
         return mx::array(logits.begin(), mx::Shape{kVocab});
+    }
+
+    std::vector<size_t> batch_sizes;
+    std::vector<mx::array> ForwardBatch(const std::vector<SequenceInput>& batch) override {
+        batch_sizes.push_back(batch.size());
+        return IModel::ForwardBatch(batch);
     }
 };
 
@@ -348,15 +355,67 @@ TEST_CASE("session reuse prefills only the delta") {
     int calls_after_first = rig.model.calls;
     REQUIRE(calls_after_first == 2);
 
+    // The second turn resends the whole conversation. The KV holds 0..10 (11
+    // was sampled last, never fed), so only 11 and the new tokens prefill.
     params.max_tokens = 1;
-    RequestId r2 = rig.engine.Submit({20, 21, 22, 23, 24}, params, SequenceId(7));
+    std::vector<TokenId> turn2 = Prompt(10, 0);
+    for (TokenId t : {10, 11, 20, 21, 22, 23, 24}) turn2.push_back(t);
+    RequestId r2 = rig.engine.Submit(turn2, params, SequenceId(7));
     auto events2 = RunToDone(rig.engine, r2);
 
     CHECK(rig.model.calls == 3);
     REQUIRE(rig.model.slices.size() == 3);
-    CHECK(rig.model.slices[2].size() == 5);
-    CHECK(rig.model.slices[2] == std::vector<TokenId>({20, 21, 22, 23, 24}));
+    CHECK(rig.model.slices[2] == std::vector<TokenId>({11, 20, 21, 22, 23, 24}));
     CHECK(TokenStream(events2) == std::vector<TokenId>{25});
+}
+
+TEST_CASE("stateless submit continues the idle session holding its prefix") {
+    Rig rig(64, 16, 63);
+    SamplingParams params;
+    params.max_tokens = 2;
+    RequestId r1 = rig.engine.Submit(Prompt(10, 0), params, std::nullopt);
+    RunToDone(rig.engine, r1);
+    REQUIRE(rig.engine.IdleSessions().size() == 1);
+
+    std::vector<TokenId> turn2 = Prompt(10, 0);
+    for (TokenId t : {10, 11, 30}) turn2.push_back(t);
+    RequestId r2 = rig.engine.Submit(turn2, params, std::nullopt);
+    RunToDone(rig.engine, r2);
+    CHECK(rig.engine.IdleSessions().size() == 1);
+    CHECK(rig.model.slices.back().size() == 1);  // decode step after the delta
+    CHECK(rig.model.slices[rig.model.slices.size() - 2] == std::vector<TokenId>({11, 30}));
+}
+
+TEST_CASE("a re-rendered reply rolls back to the prompt end and reuses the prompt") {
+    Rig rig(64, 16, 63);
+    SamplingParams params;
+    params.max_tokens = 3;
+    RequestId r1 = rig.engine.Submit(Prompt(10, 0), params, std::nullopt);
+    RunToDone(rig.engine, r1);  // generated 10, 11, 12
+
+    // The client re-renders the reply differently: only 0..9 still match.
+    std::vector<TokenId> turn2 = Prompt(10, 0);
+    for (TokenId t : {50, 51, 30}) turn2.push_back(t);
+    params.max_tokens = 1;
+    RequestId r2 = rig.engine.Submit(turn2, params, std::nullopt);
+    auto events = RunToDone(rig.engine, r2);
+    CHECK(rig.engine.IdleSessions().size() == 1);
+    CHECK(rig.model.slices.back() == std::vector<TokenId>({50, 51, 30}));
+    CHECK(TokenStream(events) == std::vector<TokenId>{31});
+}
+
+TEST_CASE("a diverged conversation resets the session and prefills in full") {
+    Rig rig(64, 16, 63);
+    SamplingParams params;
+    params.max_tokens = 1;
+    RequestId r1 = rig.engine.Submit(Prompt(10, 0), params, SequenceId(3));
+    RunToDone(rig.engine, r1);
+
+    std::vector<TokenId> other = Prompt(12, 40);
+    RequestId r2 = rig.engine.Submit(other, params, SequenceId(3));
+    auto events = RunToDone(rig.engine, r2);
+    CHECK(rig.model.slices.back() == other);
+    CHECK(TokenStream(events) == std::vector<TokenId>{52});
 }
 
 TEST_CASE("preemption restores the sequence to waiting with prompt plus output merged") {
@@ -445,6 +504,26 @@ TEST_CASE("sequence reaching pool exhaustion alone errors") {
     for (const auto& ev : events)
         if (ev.kind == TokenEvent::Kind::Error) has_error = true;
     CHECK(has_error);
+}
+
+TEST_CASE("concurrent sequences share one forward call per step") {
+    Rig rig(64, 16, 63);
+    SamplingParams params;
+    params.max_tokens = 4;
+    std::vector<RequestId> ids;
+    for (int i = 0; i < 3; ++i) ids.push_back(rig.engine.Submit(Prompt(5, 10 * i), params, std::nullopt));
+    std::map<RequestId, std::vector<TokenEvent>> events;
+    while (rig.engine.HasWork()) {
+        rig.engine.Step();
+        for (RequestId r : ids)
+            while (auto ev = rig.engine.Poll(r)) events[r].push_back(*ev);
+    }
+    for (int i = 0; i < 3; ++i) {
+        TokenId first = TokenId(10 * i + 5);
+        CHECK(TokenStream(events[ids[i]]) ==
+              std::vector<TokenId>({first, TokenId(first + 1), TokenId(first + 2), TokenId(first + 3)}));
+    }
+    CHECK(std::count(rig.model.batch_sizes.begin(), rig.model.batch_sizes.end(), size_t(3)) >= 3);
 }
 
 TEST_CASE("second submit to a busy session waits for the first") {

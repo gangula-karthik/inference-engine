@@ -169,7 +169,12 @@ class MockCache : public CacheView {
       it->second.first.eval();
       it->second.second.eval();
     }
-    return KvPair{it->second.first, it->second.second};
+    // CacheView contract: views end with one zero (sink) row.
+    auto sink = [](const mx::array& h) {
+      return mx::concatenate(
+          {h, mx::zeros({h.shape(0), h.shape(1), 1, h.shape(3)}, h.dtype())}, 2);
+    };
+    return KvPair{sink(it->second.first), sink(it->second.second)};
   }
 
   int Offset(int visit) const override {

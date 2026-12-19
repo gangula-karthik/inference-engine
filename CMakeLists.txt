@@ -76,6 +76,10 @@ target_link_libraries(inkling PRIVATE engine)
 
 add_executable(memprobe tools/memprobe.cpp)
 target_link_libraries(memprobe PRIVATE engine)
+add_executable(parity_probe tools/parity_probe.cpp)
+target_link_libraries(parity_probe PRIVATE engine)
+add_executable(batch_probe tools/batch_probe.cpp)
+target_link_libraries(batch_probe PRIVATE engine)
 
 enable_testing()
 add_executable(engine_tests

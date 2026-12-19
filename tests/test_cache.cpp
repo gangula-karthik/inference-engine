@@ -65,21 +65,23 @@ std::vector<float> ToFloats(const mx::array& a) {
     return std::vector<float>(p, p + f.size());
 }
 
+// Views are (1, n_kv, tokens + 1, head_dim): the expected history followed by
+// the all-zero attention sink row.
 void CheckView(const mx::array& a, int visit, int part, int start_pos, int tokens) {
     INFO("visit=" << visit << " part=" << part << " start=" << start_pos
                  << " tokens=" << tokens << " shape=" << a.shape(0) << "," << a.shape(1)
                  << "," << a.shape(2) << "," << a.shape(3));
     REQUIRE(a.shape(0) == 1);
     REQUIRE(a.shape(1) == kNkv);
-    REQUIRE(a.shape(2) == tokens);
+    REQUIRE(a.shape(2) == tokens + 1);
     REQUIRE(a.shape(3) == kHeadDim);
     auto got = ToFloats(a);
-    REQUIRE(got.size() == static_cast<size_t>(kNkv) * tokens * kHeadDim);
+    REQUIRE(got.size() == static_cast<size_t>(kNkv) * (tokens + 1) * kHeadDim);
     size_t i = 0;
     for (int h = 0; h < kNkv; ++h) {
-        for (int t = 0; t < tokens; ++t) {
+        for (int t = 0; t <= tokens; ++t) {
             for (int d = 0; d < kHeadDim; ++d) {
-                float want = ValueAt(visit, part, h, start_pos + t, d);
+                float want = t < tokens ? ValueAt(visit, part, h, start_pos + t, d) : 0.0f;
                 if (got[i] != want) {
                     FAIL("view mismatch at head=" << h << " token=" << t << " dim=" << d
                                                   << " got=" << got[i] << " want=" << want);
@@ -124,52 +126,21 @@ TEST_CASE("block pool acquire and release reuse ids lifo") {
     REQUIRE(pool.Acquire() == d);
 }
 
-TEST_CASE("block pool retain keeps block until last reference drops") {
+TEST_CASE("block pool ignores double release and foreign ids") {
     BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 2 * kBlockBytes);
     int a = pool.Acquire();
-    pool.Retain(a);
     pool.Release(a);
-    REQUIRE(pool.UsedBlocks() == 1);
     pool.Release(a);
-    REQUIRE(pool.UsedBlocks() == 0);
+    pool.Release(-1);
+    pool.Release(99);
     REQUIRE(pool.FreeBlocks() == 2);
+    REQUIRE(pool.UsedBlocks() == 0);
 }
 
-TEST_CASE("block pool hash index finds and drops entries") {
-    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 2 * kBlockBytes);
-    uint64_t h = 0x1234567890abcdefull;
-    REQUIRE(pool.FindHashed(h) == -1);
-    int a = pool.Acquire();
-    pool.IndexHash(h, a);
-    REQUIRE(pool.FindHashed(h) == a);
-    REQUIRE(pool.Hash(a) == h);
-    pool.Release(a);
-    REQUIRE(pool.FindHashed(h) == -1);
-    int b = pool.Acquire();
-    REQUIRE(b == a);
-    REQUIRE(pool.Hash(b) == 0);
-}
-
-TEST_CASE("rolling token hash is chained and discriminating") {
-    std::vector<TokenId> ids;
-    for (int i = 0; i < 128; ++i) ids.push_back(TokenId(1000 + i));
-
-    uint64_t h1 = HashTokens(0, ids.data(), 64);
-    uint64_t h1b = HashTokens(0, ids.data(), 64);
-    REQUIRE(h1 != 0);
-    REQUIRE(h1 == h1b);
-
-    std::vector<TokenId> other = ids;
-    other[63] = TokenId(other[63] + 1);
-    REQUIRE(HashTokens(0, other.data(), 64) != h1);
-
-    REQUIRE(HashTokens(h1, ids.data() + 64, 64) != h1);
-    REQUIRE(HashTokens(0xfeedfaceull, ids.data(), 64) != h1);
-    REQUIRE(HashTokens(0, ids.data(), 32) != HashTokens(0, ids.data() + 32, 32));
-}
-
-TEST_CASE("sliding visit returns windowed chronological history across wraps") {
-    ModelConfig config = MakeConfig(kWindow);
+// A chunk of L queries sees min(total, window - 1) earlier keys plus its own L
+// keys (mlx-lm RotatingKVCache semantics), so every query has a full window.
+TEST_CASE("sliding visit gives every query in a chunk a full window") {
+    ModelConfig config = MakeConfig(kWindow);  // window 4, ring capacity 8
     BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 8 * kBlockBytes);
     KVCache cache(config, pool);
 
@@ -179,34 +150,46 @@ TEST_CASE("sliding visit returns windowed chronological history across wraps") {
     REQUIRE(cache.Offset(0) == 3);
 
     r = AppendChunk(cache, 0, 3, 2);
-    CheckView(r.k, 0, 0, 1, 4);
+    CheckView(r.k, 0, 0, 0, 5);
     REQUIRE(cache.Offset(0) == 5);
 
+    // Compaction keeps window - 1 keys.
     r = AppendChunk(cache, 0, 5, 4);
-    CheckView(r.k, 0, 0, 5, 4);
-    CheckView(r.v, 0, 1, 5, 4);
+    CheckView(r.k, 0, 0, 2, 7);
+    CheckView(r.v, 0, 1, 2, 7);
     REQUIRE(cache.Offset(0) == 9);
 
+    // Single-token decode sees exactly the window.
+    const int starts[] = {6, 7, 8};
     for (int i = 0; i < 3; ++i) {
         r = AppendChunk(cache, 0, 9 + i, 1);
         REQUIRE(cache.Offset(0) == 10 + i);
+        CheckView(r.k, 0, 0, starts[i], 4);
     }
-    CheckView(r.k, 0, 0, 8, 4);
     CheckView(r.v, 0, 1, 8, 4);
 
+    // Chunks too long for the ring take the direct path.
     r = AppendChunk(cache, 0, 12, 20);
     REQUIRE(cache.Offset(0) == 32);
-    CheckView(r.k, 0, 0, 28, 4);
-    CheckView(r.v, 0, 1, 28, 4);
+    CheckView(r.k, 0, 0, 9, 23);
+    CheckView(r.v, 0, 1, 9, 23);
 
     r = AppendChunk(cache, 0, 32, 8);
     REQUIRE(cache.Offset(0) == 40);
-    CheckView(r.k, 0, 0, 36, 4);
+    CheckView(r.k, 0, 0, 29, 11);
+
+    // The ring resumes cleanly after the direct path.
+    r = AppendChunk(cache, 0, 40, 1);
+    CheckView(r.k, 0, 0, 37, 4);
+    r = AppendChunk(cache, 0, 41, 5);
+    CheckView(r.k, 0, 0, 38, 8);
+    CheckView(r.v, 0, 1, 38, 8);
+    REQUIRE(cache.Offset(0) == 46);
 }
 
 TEST_CASE("global visit accumulates unbounded history") {
     ModelConfig config = MakeConfig(kWindow);
-    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 8 * kBlockBytes);
+    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 64 * kBlockBytes);
     KVCache cache(config, pool);
 
     auto r = AppendChunk(cache, kGlobalVisit, 0, 3);
@@ -228,10 +211,13 @@ TEST_CASE("visits keep independent histories") {
 
     for (int v = 0; v < kNumLayers; ++v) {
         auto r = AppendChunk(cache, v, 0, 5);
-        int expect = v == kGlobalVisit ? 5 : 4;
-        CheckView(r.k, v, 0, 5 - expect, expect);
-        CheckView(r.v, v, 1, 5 - expect, expect);
-        REQUIRE(cache.Offset(v) == 5);
+        CheckView(r.k, v, 0, 0, 5);
+        CheckView(r.v, v, 1, 0, 5);
+        r = AppendChunk(cache, v, 5, 2);
+        int start = v == kGlobalVisit ? 0 : 5 - (kWindow - 1);
+        CheckView(r.k, v, 0, start, 7 - start);
+        CheckView(r.v, v, 1, start, 7 - start);
+        REQUIRE(cache.Offset(v) == 7);
     }
 }
 
@@ -249,7 +235,9 @@ TEST_CASE("ring blocks are charged on first append and returned on release") {
     REQUIRE(pool.UsedBlocks() == ring_blocks);
 
     AppendChunk(cache, kGlobalVisit, 0, 1);
-    REQUIRE(cache.NumBlocks() == ring_blocks);
+    REQUIRE(cache.SlabBlocks() == 1);
+    REQUIRE(cache.NumBlocks() == ring_blocks + 1);
+    REQUIRE(pool.UsedBlocks() == ring_blocks + 1);
 
     cache.Release();
     REQUIRE(cache.NumBlocks() == 0);
@@ -265,9 +253,9 @@ TEST_CASE("pool without global blocks never charges the ring") {
     REQUIRE(cache.RingBlocks() == 0);
 
     auto r = AppendChunk(cache, 3, 0, 7);
-    CheckView(r.k, 3, 0, 3, 4);
-    REQUIRE(cache.NumBlocks() == 0);
-    cache.OnGroupComplete(42);
+    CheckView(r.k, 3, 0, 0, 7);
+    r = AppendChunk(cache, 3, 7, 1);
+    CheckView(r.k, 3, 0, 4, 4);
     REQUIRE(cache.NumBlocks() == 0);
     cache.Release();
 }
@@ -294,130 +282,88 @@ TEST_CASE("ring charge failure surfaces pool exhaustion") {
     REQUIRE(pool.UsedBlocks() == 0);
 }
 
-TEST_CASE("on group complete snapshots global kv into a superblock") {
+TEST_CASE("global slab is charged one block per block of capacity") {
     ModelConfig config = MakeConfig(kWindow);
-    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 8 * kBlockBytes);
+    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 64 * kBlockBytes);
     KVCache cache(config, pool);
+    const size_t ring = cache.RingBlocks();
 
-    std::vector<TokenId> ids;
-    for (int i = 0; i < kBlockTokens; ++i) ids.push_back(TokenId(5000 + i));
-    AppendChunk(cache, kGlobalVisit, 0, kBlockTokens);
-    uint64_t h = HashTokens(0, ids.data(), ids.size());
+    AppendChunk(cache, kGlobalVisit, 0, 1);
+    REQUIRE(cache.SlabBlocks() == 1);
+    AppendChunk(cache, kGlobalVisit, 1, kBlockTokens - 1);
+    REQUIRE(cache.SlabBlocks() == 1);
+    AppendChunk(cache, kGlobalVisit, kBlockTokens, 1);
+    REQUIRE(cache.SlabBlocks() == 2);
+    auto r = AppendChunk(cache, kGlobalVisit, kBlockTokens + 1, 128);
+    REQUIRE(cache.SlabBlocks() == 4);  // 193 tokens -> 256 positions
+    REQUIRE(pool.UsedBlocks() == ring + 4);
+    CheckView(r.k, kGlobalVisit, 0, 0, kBlockTokens + 129);
+    CheckView(r.v, kGlobalVisit, 1, 0, kBlockTokens + 129);
 
-    size_t used_before = pool.UsedBlocks();
-    cache.OnGroupComplete(h);
-    REQUIRE(pool.UsedBlocks() == used_before + 1);
-    REQUIRE(cache.NumBlocks() == cache.RingBlocks() + 1);
-
-    int id = pool.FindHashed(h);
-    REQUIRE(id >= 0);
-    REQUIRE(pool.Hash(id) == h);
-
-    mx::array& snap = pool.kv(id);
-    REQUIRE(snap.shape(0) == 1);
-    REQUIRE(snap.shape(1) == 2);
-    REQUIRE(snap.shape(2) == kNkv);
-    REQUIRE(snap.shape(3) == kBlockTokens);
-    REQUIRE(snap.shape(4) == kHeadDim);
-    auto got = ToFloats(snap);
-    size_t i = 0;
-    for (int part = 0; part < 2; ++part) {
-        for (int hidx = 0; hidx < kNkv; ++hidx) {
-            for (int t = 0; t < kBlockTokens; ++t) {
-                for (int d = 0; d < kHeadDim; ++d) {
-                    REQUIRE(got[i] == ValueAt(kGlobalVisit, part, hidx, t, d));
-                    ++i;
-                }
-            }
-        }
-    }
-}
-
-TEST_CASE("on group complete gates on the 64 token boundary") {
-    ModelConfig config = MakeConfig(kWindow);
-    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 8 * kBlockBytes);
-    KVCache cache(config, pool);
-
-    std::vector<TokenId> ids;
-    for (int i = 0; i < kBlockTokens; ++i) ids.push_back(TokenId(7000 + i));
-    uint64_t h = HashTokens(0, ids.data(), ids.size());
-
-    AppendChunk(cache, kGlobalVisit, 0, kBlockTokens - 1);
-    cache.OnGroupComplete(h);
-    REQUIRE(pool.FindHashed(h) == -1);
-    REQUIRE(cache.NumBlocks() == cache.RingBlocks());
-
-    AppendChunk(cache, kGlobalVisit, kBlockTokens - 1, 1);
-    cache.OnGroupComplete(h);
-    REQUIRE(pool.FindHashed(h) >= 0);
-
-    std::vector<TokenId> ids2;
-    for (int i = 0; i < kBlockTokens; ++i) ids2.push_back(TokenId(8000 + i));
-    uint64_t h2 = HashTokens(h, ids2.data(), ids2.size());
-    AppendChunk(cache, kGlobalVisit, kBlockTokens, kBlockTokens);
-    cache.OnGroupComplete(h2);
-    REQUIRE(pool.FindHashed(h2) >= 0);
-    REQUIRE(pool.FindHashed(h2) != pool.FindHashed(h));
-}
-
-TEST_CASE("identical prefixes share one superblock via copy on write") {
-    ModelConfig config = MakeConfig(kWindow);
-    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 8 * kBlockBytes);
-    KVCache a(config, pool);
-    KVCache b(config, pool);
-
-    std::vector<TokenId> ids;
-    for (int i = 0; i < kBlockTokens; ++i) ids.push_back(TokenId(9000 + i));
-    uint64_t h = HashTokens(0, ids.data(), ids.size());
-
-    AppendChunk(a, kGlobalVisit, 0, kBlockTokens);
-    a.OnGroupComplete(h);
-    int id = pool.FindHashed(h);
-    REQUIRE(id >= 0);
-
-    AppendChunk(b, kGlobalVisit, 0, kBlockTokens);
-    size_t used_before = pool.UsedBlocks();
-    b.OnGroupComplete(h);
-    REQUIRE(pool.UsedBlocks() == used_before);
-    REQUIRE(pool.FindHashed(h) == id);
-    REQUIRE(a.NumBlocks() == a.RingBlocks() + 1);
-    REQUIRE(b.NumBlocks() == b.RingBlocks() + 1);
-
-    a.Release();
-    REQUIRE(pool.FindHashed(h) == id);
-    REQUIRE(pool.UsedBlocks() == b.NumBlocks());
-
-    b.Release();
-    REQUIRE(pool.FindHashed(h) == -1);
+    cache.Release();
+    REQUIRE(cache.SlabBlocks() == 0);
     REQUIRE(pool.UsedBlocks() == 0);
-    REQUIRE(pool.FreeBlocks() == 8);
-
-    int reuse1 = pool.Acquire();
-    int reuse2 = pool.Acquire();
-    REQUIRE(reuse2 == id);
 }
 
-TEST_CASE("distinct groups allocate distinct superblocks") {
+TEST_CASE("slab growth failure surfaces pool exhaustion and keeps history") {
     ModelConfig config = MakeConfig(kWindow);
-    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 8 * kBlockBytes);
-    KVCache a(config, pool);
-    KVCache b(config, pool);
-
-    std::vector<TokenId> ids_a;
-    std::vector<TokenId> ids_b;
-    for (int i = 0; i < kBlockTokens; ++i) {
-        ids_a.push_back(TokenId(100 + i));
-        ids_b.push_back(TokenId(200 + i));
+    size_t ring = 0;
+    {
+        BlockPool probe(kNkv, kHeadDim, kBlockTokens, 1, 8 * kBlockBytes);
+        ring = KVCache(config, probe).RingBlocks();
     }
-    uint64_t ha = HashTokens(0, ids_a.data(), ids_a.size());
-    uint64_t hb = HashTokens(0, ids_b.data(), ids_b.size());
-    REQUIRE(ha != hb);
+    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, (ring + 1) * kBlockBytes);
+    KVCache cache(config, pool);
 
-    AppendChunk(a, kGlobalVisit, 0, kBlockTokens);
-    a.OnGroupComplete(ha);
-    AppendChunk(b, kGlobalVisit, 0, kBlockTokens);
-    b.OnGroupComplete(hb);
+    AppendChunk(cache, kGlobalVisit, 0, kBlockTokens);
+    REQUIRE(pool.FreeBlocks() == 0);
+    REQUIRE_THROWS_AS(AppendChunk(cache, kGlobalVisit, kBlockTokens, 1),
+                      std::runtime_error);
+    REQUIRE(cache.SlabBlocks() == 1);
+    REQUIRE(cache.Offset(kGlobalVisit) == kBlockTokens);
 
-    REQUIRE(pool.FindHashed(ha) != pool.FindHashed(hb));
-    REQUIRE(pool.UsedBlocks() == a.RingBlocks() + b.RingBlocks() + 2);
+    cache.Release();
+    REQUIRE(pool.UsedBlocks() == 0);
+    REQUIRE(pool.FreeBlocks() == ring + 1);
+}
+
+TEST_CASE("rollback restores the checkpointed history and zero sink rows") {
+    ModelConfig config = MakeConfig(kWindow);  // window 4, ring capacity 8
+    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 64 * kBlockBytes);
+    KVCache cache(config, pool);
+    for (int v = 0; v < kNumLayers; ++v) AppendChunk(cache, v, 0, 6);
+    cache.Checkpoint();
+    REQUIRE(cache.CheckpointTokens() == 6);
+
+    // Generate 3 tokens: fits in the ring without compaction.
+    for (int t = 6; t < 9; ++t)
+        for (int v = 0; v < kNumLayers; ++v) AppendChunk(cache, v, t, 1);
+    REQUIRE(cache.CheckpointTokens() == 6);
+    REQUIRE(cache.Rollback());
+    REQUIRE(cache.Offset(0) == 6);
+    REQUIRE(cache.Offset(kGlobalVisit) == 6);
+
+    // New tokens continue from position 6 with the original history intact.
+    auto r = AppendChunk(cache, 0, 6, 1);
+    CheckView(r.k, 0, 0, 3, 4);
+    r = AppendChunk(cache, kGlobalVisit, 6, 2);
+    CheckView(r.k, kGlobalVisit, 0, 0, 8);
+    CheckView(r.v, kGlobalVisit, 1, 0, 8);
+}
+
+TEST_CASE("a ring compaction after the checkpoint invalidates it") {
+    ModelConfig config = MakeConfig(kWindow);
+    BlockPool pool(kNkv, kHeadDim, kBlockTokens, 1, 64 * kBlockBytes);
+    KVCache cache(config, pool);
+    AppendChunk(cache, 0, 0, 2);
+    cache.Checkpoint();
+    REQUIRE(cache.CheckpointTokens() == 2);
+    // 8 - 2 = 6 free rows; the seventh generated token compacts the ring.
+    for (int t = 2; t < 8; ++t) AppendChunk(cache, 0, t, 1);
+    REQUIRE(cache.CheckpointTokens() == 2);
+    AppendChunk(cache, 0, 8, 1);
+    REQUIRE(cache.CheckpointTokens() == 0);
+    REQUIRE_FALSE(cache.Rollback());
+    cache.Release();
+    REQUIRE(pool.UsedBlocks() == 0);
 }
