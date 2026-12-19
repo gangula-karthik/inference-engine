@@ -16,7 +16,14 @@
 #include "tokenizer/tokenizer.h"
 
 Server::Server(Engine& engine, ITokenizer& tokenizer, const std::string& model_name, int port)
-    : engine_(engine), tokenizer_(tokenizer), model_name_(model_name), port_(port) {}
+    : Server(tokenizer, model_name, port, std::make_shared<EngineSlot>()) {
+    slot_->engine = &engine;
+    slot_->ready.store(true);
+}
+
+Server::Server(ITokenizer& tokenizer, const std::string& model_name, int port,
+               std::shared_ptr<EngineSlot> slot)
+    : tokenizer_(tokenizer), model_name_(model_name), port_(port), slot_(std::move(slot)) {}
 
 void Server::Run() {
     httplib::Server svr;
@@ -29,13 +36,16 @@ void Server::Run() {
     const std::optional<TokenId> thinking_id = tokenizer_.AddedToken("<|content_thinking|>");
     const ChatTemplate tmpl(tokenizer_);
 
+    auto ready = [this] { return slot_->ready.load(); };
+    auto engine = [this] { return slot_->engine; };
+
     std::thread worker([&] {
         mx::set_default_stream(SharedGpuStream());
         std::unique_lock<std::mutex> lk(engine_mutex);
         while (true) {
-            work_cv.wait(lk, [&] { return stopping.load() || engine_.HasWork(); });
+            work_cv.wait(lk, [&] { return stopping.load() || (ready() && engine()->HasWork()); });
             if (stopping.load()) return;
-            engine_.Step();
+            engine()->Step();
             ++step_epoch;
             step_cv.notify_all();
             lk.unlock();
@@ -53,7 +63,7 @@ void Server::Run() {
         RequestId id;
         {
             std::lock_guard<std::mutex> lk(engine_mutex);
-            id = engine_.Submit(prompt, params, std::nullopt);
+            id = engine()->Submit(prompt, params, std::nullopt);
             work_cv.notify_all();
         }
         return id;
@@ -61,7 +71,7 @@ void Server::Run() {
 
     auto poll_event = [&](RequestId id) -> std::optional<TokenEvent> {
         std::unique_lock<std::mutex> lk(engine_mutex);
-        auto ev = engine_.Poll(id);
+        auto ev = engine()->Poll(id);
         if (ev) return ev;
         uint64_t seen = step_epoch;
         step_cv.wait(lk, [&] { return step_epoch != seen || stopping.load(); });
@@ -82,7 +92,17 @@ void Server::Run() {
                         "application/json");
     };
 
+    auto loading = [&](httplib::Response& res) {
+        res.status = 503;
+        res.set_content(OaiApi::ErrorResponse("model is loading", "loading"),
+                        "application/json");
+    };
+
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!ready()) {
+            loading(res);
+            return;
+        }
         std::string parse_error;
         auto parsed = OaiApi::ParseChatCompletion(req.body, parse_error);
         if (!parsed) {
@@ -169,11 +189,16 @@ void Server::Run() {
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+        if (!ready()) {
+            loading(res);
+            return;
+        }
         res.set_content(OaiApi::ModelsResponse(model_name_), "application/json");
     });
 
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
-        res.set_content("{\"status\": \"ok\"}", "application/json");
+        res.set_content(ready() ? "{\"status\": \"ok\"}" : "{\"status\": \"loading\"}",
+                        "application/json");
     });
 
     svr.Get("/v1/chat/completions", method_not_allowed);

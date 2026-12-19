@@ -1,7 +1,9 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 
 #include "cache/block_pool.h"
 #include "chat/template.h"
@@ -62,6 +64,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::shared_ptr<EngineSlot> slot;
+    std::optional<Server> server;
+    std::thread serve_thread;
+    if (args.mode == "serve") {
+        slot = std::make_shared<EngineSlot>();
+        server.emplace(*tokenizer, args.model_name, args.port, slot);
+        serve_thread = std::thread([&] { server->Run(); });
+    }
+
     auto weights = Weights::Load(args.model_dir);
     auto model = std::make_unique<InklingModel>(config, std::move(weights));
 
@@ -74,8 +85,9 @@ int main(int argc, char** argv) {
                   [](const SamplingParams& p) { return MakeSampler(p); }, pool);
 
     if (args.mode == "serve") {
-        Server server(engine, *tokenizer, args.model_name, args.port);
-        server.Run();
+        slot->engine = &engine;
+        slot->ready.store(true);
+        serve_thread.join();
         return 0;
     }
 
