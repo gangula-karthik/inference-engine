@@ -160,10 +160,11 @@ Each pattern below exists because it removed a concrete pain — nondeterministi
 ## Validation Against the Reference Implementation
 
 - **Loader equivalence.** Decode output tokens are bit-identical across all three weight-loading stages (mmap, per-tensor Metal IO, coalesced Metal IO): the first decode tokens are 200008, 371, 150409 in every configuration. The loader changes are pure I/O restructuring with no numerical effect on the model.
+- **Cache restructure equivalence.** The same token sequence (all 64 decode steps) is bit-identical before and after the KV-cache restructuring: head-major layout, ring buffers, strided slabs, and superblock snapshots change only how bytes are stored and moved, not the arithmetic.
 
 ## Benchmarks
 
-All measurements below cover weight loading on an M4 Max (48 GB unified memory), taken with the `memprobe` harness (23-token prefill plus decode steps) against the 16.08 GiB 4-bit mixed-quant checkpoint (4 safetensors shards, 1,627 tensors). "Cold" means the page cache was evicted by allocating and touching ~38 GB of anonymous memory (passwordless `sudo purge` was unavailable) and measured immediately; "warm" means back-to-back `memprobe` runs, which is conservative — the probe's own ~24 GB peak partially evicts the 16 GiB file cache. Server startup was measured by polling `/health` from process start.
+Measurements were taken on an M4 Max (48 GB unified memory) against the 16.08 GiB 4-bit mixed-quant checkpoint (4 safetensors shards, 1,627 tensors). `memprobe` numbers use its 23-token prefill plus decode steps; server numbers use `scripts/bench_cache.py` (prefill scaling, multi-turn, and concurrency scenarios against a fresh `inkling serve` process). "Cold" means the page cache was evicted by allocating and touching ~38 GB of anonymous memory (passwordless `sudo purge` was unavailable) and measured immediately; "warm" means back-to-back `memprobe` runs, which is conservative — the probe's own ~24 GB peak partially evicts the 16 GiB file cache. Server startup was measured by polling `/health` from process start.
 
 ### Weight loading
 
@@ -182,11 +183,36 @@ The loader went through three measured stages:
 
 1. **mmap.** Tensors were mmap'd and wrapped with Metal's `newBufferWithBytesNoCopy`. The "load" moved zero bytes: the full 16 GiB was deferred into page faults served one at a time during the first forward pass, so the first prefill paid the entire I/O cost. The 1.13 s "warm load" was an illusion — no bytes moved, and the cost was hiding in prefill. That is why the table reports load + prefill to first token rather than load time alone.
 2. **Per-tensor Metal IO** (`be59b0e`). MLX's own `mx::load` with `Load::eval_gpu` throws "Not implemented" on Metal, so there was no off-the-shelf fast path. A custom loader on a high-priority concurrent `MTL::IOCommandQueue`, with one `MTL::IOFileHandle` per shard, issues one `loadBuffer` per tensor into MLX-allocator `StorageModeShared` buffers (built via the `array(allocator::Data, shape, dtype)` constructor). Weights became resident before the first forward pass; the safetensors module stays MLX-free, and the mmap path remains as a fallback.
-3. **Coalesced per-shard reads** (`d533096`). Profiling showed stage 2 was command-overhead-bound, not disk-bound: 1,627 per-tensor `loadBuffer` commands ran at 7–14 GB/s warm, while 4 large commands ran at 96–203 GB/s. Tensors are perfectly contiguous within each shard (verified from headers), so each shard now streams into a single MLX pool buffer, issued as 1 GiB chunks — Metal IO silently fails `loadBuffer` at sizes ≥ 2 GiB (found by binary-search probing), hence ~18 commands instead of 4. Aligned tensors are zero-copy views of the shard buffer (mirroring MLX's `unsafe_weak_copy`; a no-op deleter keeps the shard alive, and interior pointers are never returned to the allocator pool). The ~626 misaligned small tensors (<16 KB) get an aligned pool-buffer copy.
+3. **Coalesced per-shard reads** (`d533096`). Coalescing contiguous tensors reduces 1,627 per-tensor `loadBuffer` commands to ~18 chunked reads across the 4 shards, trimming ~0.3–0.5 s of command overhead while remaining bounded by SSD and page-cache bandwidth (2.27 s cold at ~7 GB/s; 0.55 s when the full 16 GiB sits warm in the OS page cache). Each shard streams into a single MLX pool buffer in 1 GiB chunks because `MTLIOCommandBuffer::loadBuffer` (like macOS `pread`) rejects single reads above `INT_MAX` (`2^31 - 1` bytes, failing silently with `IOStatusError` unless checked). Aligned tensors are zero-copy views of the shard buffer (mirroring MLX's `unsafe_weak_copy`; a no-op deleter keeps the shard alive, and interior pointers are never returned to the allocator pool). The ~626 misaligned small tensors (<16 KB) get an aligned pool-buffer copy.
 
 The decode gain from stage 2 to 3 (0.9 → 1.1 tok/s) is allocator behavior, not I/O: 1,627 small pool allocations became 4 page-aligned ones. It costs ~0.6 GB of peak memory for the pool buffers. Cold load now sits at the SSD's sequential floor (~7 GB/s over 16 GiB), so no code change will make it materially faster; the real wins were warm-case throughput and moving cost out of the first user request. Decode output is bit-identical across all three stages, so the loader changes are pure I/O restructuring.
 
 **Server startup.** Since `eaaa83f`, the HTTP port binds before weights load: `/health` returns `{"status": "loading"}` and `/v1/*` return 503 until the engine is ready. The port answers ~20 ms after process start, so clients connect and wait on a well-defined status instead of retrying a refused connection.
+
+### KV cache
+
+The cache went from one `[B, T, n_kv*head_dim]` tensor per visit (grown by `concatenate`, re-sliced and transposed on every attention) to head-major `[B, n_kv, cap, head_dim]` buffers: 40 sliding-window visits write fixed double-size ring buffers in place, and the 8 global visits share one strided slab grown geometrically. A flat superblock pool (2 MiB blocks covering all 8 global visits × 64 tokens) backs copy-on-write prefix snapshots, indexed by a CPU rolling hash over token IDs instead of a GPU hash of KV bytes.
+
+| Metric (memprobe, paired runs) | Before | After |
+|---|---|---|
+| Prefill 23 tokens, warm | 8.47 s | 4.20 s |
+| Decode, 64 steps | 0.96 tok/s | 2.00 tok/s |
+| Decode step time, steps 0–63 | 0.78–1.58 s | 0.49–0.52 s, flat |
+| Memory after load / peak | 17.27 / 24.16 GB | 17.27 / 24.52 GB |
+
+| Metric (server, `scripts/bench_cache.py`) | Before | After |
+|---|---|---|
+| TTFT, 310 / 1151 / 4537-token prompt | 18.9 / 57.3 / 224.0 s | 17.2 / 56.5 / 234.3 s |
+| Decode ITL mean at 4537-token context | 0.628 s | 0.595 s |
+| Decode ITL p99 at 4537-token context | 1.905 s | 1.274 s |
+| 4 concurrent requests, wall time | 181.3 s | 154.1 s |
+
+What changed and what didn't:
+
+- **Decode doubled.** The old cache paid 96 forced `.eval()` syncs and an O(N²) history re-concatenation per token; both are gone. In the direct decode loop the step time is flat at ~0.50 s and no longer grows with context, which is what shows up as the improved p99 under the server.
+- **Long-context prefill is unchanged.** Prefill runs ~50 ms/token before and after: it is compute-bound in the 48 layer visits and 128-expert MoE routing, not in KV management. The earlier projection that the re-concatenation dominated prefill was wrong — it was a per-decode-token tax.
+- **Prefix reuse dedups memory, not compute.** Identical 64-token groups now hit the hash index and share superblocks (verified in a two-session smoke test: both sessions retain the same blocks and produce identical output). But a new session still replays the full prefix, because the sliding-window rings and conv states cannot be restored from superblocks without recomputing them. Repeat-turn TTFT therefore stays at full prefill cost for fresh sessions; same-session turns already prefill only the delta.
+- **Rings are double-buffered, not modulo.** A true modulo ring scrambles slot order, and softmax reduction over scrambled slots permutes floating-point additions — output would drift from the reference. The double buffer (320 MiB per user) keeps chronological order, so decode stays bit-identical.
 
 ## What I Skipped and Why
 
