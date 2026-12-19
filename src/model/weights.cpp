@@ -387,15 +387,61 @@ void InferQuantization(const ModelConfig& cfg,
   }
 }
 
-struct ResidentTensor {
+struct ShardBuffer {
+  ~ShardBuffer() { mx::allocator::allocator().free(buffer); }
+  explicit ShardBuffer(mx::allocator::Buffer b) : buffer(b) {}
   mx::allocator::Buffer buffer;
-  const TensorMeta* meta;
 };
 
-// Reads tensors straight from disk into MLX-owned Metal buffers with a Metal
-// IO command queue, so weights are resident before the first forward pass
-// instead of faulting mmap pages in mid-decode. Returns false when Metal IO is
-// unavailable or a load fails; the caller then falls back to the mmap path.
+using ShardPtr = std::shared_ptr<ShardBuffer>;
+
+// View of tensor bytes inside a loaded shard buffer. Aligned tensors wrap the
+// shard buffer zero-copy; the deleter only keeps the shard alive, so the
+// interior pointer is never returned to the allocator pool. Misaligned
+// tensors get an aligned copy in their own pool buffer.
+mx::array MakeShardArray(const ShardPtr& shard, size_t byte_offset,
+                         mx::Shape shape, mx::Dtype dtype) {
+  size_t count = 1;
+  for (int d : shape) count *= static_cast<size_t>(d);
+  size_t nbytes = count * dtype.size();
+  const uint8_t* data =
+      static_cast<uint8_t*>(shard->buffer.raw_ptr()) + byte_offset;
+  size_t align = std::max<size_t>(4, dtype.size());
+  if (nbytes == 0 || reinterpret_cast<uintptr_t>(data) % align == 0) {
+    mx::Strides strides(shape.size());
+    size_t span = 1;
+    for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
+      strides[static_cast<size_t>(i)] = static_cast<int64_t>(span);
+      span *= static_cast<size_t>(shape[i]);
+    }
+    mx::array::Flags flags;
+    flags.contiguous = true;
+    flags.row_contiguous = true;
+    flags.col_contiguous =
+        count <= 1 ||
+        count == static_cast<size_t>(*std::max_element(shape.begin(), shape.end()));
+    ShardPtr keep = shard;
+    mx::array view(std::move(shape), dtype, nullptr, {});
+    view.set_data(
+        mx::allocator::Data(shard->buffer, [keep](mx::allocator::Buffer) {}),
+        count, std::move(strides), flags, byte_offset);
+    view.set_status(mx::array::Status::available);
+    return view;
+  }
+  mx::allocator::Buffer copy = mx::allocator::allocator().malloc(nbytes);
+  std::memcpy(copy.raw_ptr(), data, nbytes);
+  return mx::array(
+      mx::allocator::Data(copy, [](mx::allocator::Buffer b) {
+        mx::allocator::allocator().free(b);
+      }),
+      std::move(shape), dtype);
+}
+
+// Reads each shard's contiguous tensor span from disk into one MLX-owned Metal
+// buffer with a Metal IO command queue, so weights are resident before the
+// first forward pass instead of faulting mmap pages in mid-decode. Returns
+// false when Metal IO is unavailable or a load fails; the caller then falls
+// back to the mmap path.
 bool LoadResident(SafetensorsArchive& archive,
                   const std::vector<std::string>& names,
                   std::map<std::string, mx::array>& out) {
@@ -403,7 +449,7 @@ bool LoadResident(SafetensorsArchive& archive,
   MTL::Device* device = mx::metal::device(mx::Device::gpu).mtl_device();
   NS::Error* error = nullptr;
   auto descriptor = NS::TransferPtr(MTL::IOCommandQueueDescriptor::alloc()->init());
-  descriptor->setMaxCommandBufferCount(8);
+  descriptor->setMaxCommandBufferCount(32);
   descriptor->setPriority(MTL::IOPriorityHigh);
   descriptor->setType(MTL::IOCommandQueueTypeConcurrent);
   auto queue = NS::TransferPtr(device->newIOCommandQueue(descriptor.get(), &error));
@@ -416,22 +462,29 @@ bool LoadResident(SafetensorsArchive& archive,
     if (file < archive.FileCount()) by_file[file].push_back(name);
   }
 
-  std::map<std::string, ResidentTensor> loaded;
-  auto fail = [&loaded]() {
-    for (auto& [_, entry] : loaded) mx::allocator::allocator().free(entry.buffer);
+  std::vector<NS::SharedPtr<MTL::IOCommandBuffer>> in_flight;
+
+  std::map<size_t, ShardPtr> shards;
+  auto fail = [&shards, &in_flight]() {
+    for (auto& commands : in_flight) commands->waitUntilCompleted();
+    in_flight.clear();
+    shards.clear();
     return false;
   };
-
-  std::vector<NS::SharedPtr<MTL::IOCommandBuffer>> in_flight;
   auto drain = [&](bool all) {
-    while (!in_flight.empty() && (all || in_flight.size() >= 8)) {
+    bool ok = true;
+    while (!in_flight.empty() && (all || in_flight.size() >= 16)) {
       in_flight.front()->waitUntilCompleted();
-      if (in_flight.front()->status() != MTL::IOStatusComplete) return false;
+      if (in_flight.front()->status() != MTL::IOStatusComplete) ok = false;
       in_flight.erase(in_flight.begin());
     }
-    return true;
+    return ok;
   };
 
+  // loadBuffer rejects sizes at or above 2 GiB, so each shard's span is issued
+  // as 1 GiB chunks, one concurrent command buffer each.
+  constexpr uint64_t kChunk = 1ull << 30;
+  std::map<size_t, uint64_t> span_begin;
   for (const auto& [file, file_names] : by_file) {
     auto handle = NS::TransferPtr(device->newIOHandle(
         NS::URL::fileURLWithPath(NS::String::string(
@@ -439,31 +492,45 @@ bool LoadResident(SafetensorsArchive& archive,
         &error));
     if (handle.get() == nullptr) return fail();
     uint64_t base = archive.DataBegin(file);
-    auto commands = NS::RetainPtr(queue->commandBuffer());
+    uint64_t min_off = UINT64_MAX;
+    uint64_t max_end = 0;
     for (const auto& name : file_names) {
       const TensorMeta* meta = archive.Find(name);
-      size_t count = 1;
-      for (size_t d : meta->shape) count *= d;
-      size_t nbytes = count * DtypeFromSafetensors(name, meta->dtype).size();
-      mx::allocator::Buffer buffer = mx::allocator::allocator().malloc(nbytes);
-      loaded.insert_or_assign(name, ResidentTensor{buffer, meta});
-      if (nbytes == 0) continue;
-      commands->loadBuffer(static_cast<MTL::Buffer*>(buffer.ptr()), 0, nbytes,
-                           handle.get(), base + meta->data_offsets.first);
+      min_off = std::min<uint64_t>(min_off, meta->data_offsets.first);
+      max_end = std::max<uint64_t>(max_end, meta->data_offsets.second);
     }
-    commands->commit();
-    in_flight.push_back(commands);
-    if (!drain(false)) return fail();
+    uint64_t span = max_end > min_off ? max_end - min_off : 0;
+    auto shard = std::make_shared<ShardBuffer>(mx::allocator::Buffer(nullptr));
+    try {
+      if (span > 0) shard->buffer = mx::allocator::allocator().malloc(span);
+    } catch (...) {
+      return fail();
+    }
+    shards[file] = shard;
+    span_begin[file] = base + min_off;
+    for (uint64_t off = 0; off < span; off += kChunk) {
+      uint64_t size = std::min(kChunk, span - off);
+      auto chunk = NS::RetainPtr(queue->commandBuffer());
+      chunk->loadBuffer(static_cast<MTL::Buffer*>(shard->buffer.ptr()), off,
+                        size, handle.get(), base + min_off + off);
+      chunk->commit();
+      in_flight.push_back(chunk);
+      if (!drain(false)) return fail();
+    }
   }
   if (!drain(true)) return fail();
 
-  for (const auto& [name, entry] : loaded) {
-    mx::Shape shape(entry.meta->shape.begin(), entry.meta->shape.end());
-    out.emplace(name, mx::array(
-        mx::allocator::Data(entry.buffer, [](mx::allocator::Buffer b) {
-          mx::allocator::allocator().free(b);
-        }),
-        shape, DtypeFromSafetensors(name, entry.meta->dtype)));
+  for (const auto& [file, file_names] : by_file) {
+    const ShardPtr& shard = shards.at(file);
+    for (const auto& name : file_names) {
+      const TensorMeta* meta = archive.Find(name);
+      mx::Shape shape(meta->shape.begin(), meta->shape.end());
+      size_t byte_offset = static_cast<size_t>(
+          archive.DataBegin(file) + meta->data_offsets.first -
+          span_begin.at(file));
+      out.emplace(name, MakeShardArray(shard, byte_offset, std::move(shape),
+                                       DtypeFromSafetensors(name, meta->dtype)));
+    }
   }
   return true;
 }
