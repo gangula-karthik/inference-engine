@@ -123,6 +123,19 @@ The sampler filters only last-position logits per request, checks stop condition
 
 ![alt text](image-6.png)
 
+### Design Patterns
+
+Each pattern below exists because it removed a concrete pain — nondeterministic tests, an OOM, or a duplicated frontend — not for its own sake.
+
+- **Strategy — `ISampler`** (`src/sampling/sampler.h`): greedy, temperature, top-k, and top-p are interchangeable per request. Each sequence builds its sampler from its own `SamplingParams`.
+- **Factory + dependency injection — `SamplerFactory`** (`src/runtime/engine.h`): the engine never knows which sampler it gets. `main.cpp` wires the real one; the test rig injects a `FakeSampler`. This seam is what makes deterministic engine tests possible.
+- **Facade — `Submit` / `Poll` / `Step`** (`src/runtime/engine.h`): the whole runtime — scheduler, preemption, KV pooling, sampling — sits behind three calls.
+- **Adapter** — three of them: `oai_api.cpp` maps engine token events to OpenAI JSON and SSE, `repl.cpp` maps them to the terminal, and `FromOmlx` in `weights.cpp` maps the oMLX checkpoint layout onto the engine's canonical tensor names. The CLI and server being thin adapters over one engine is a hard requirement, so this pattern is load-bearing.
+- **Object pool — `BlockPool`** (`src/cache/block_pool.h`): the paged KV cache is a fixed budget of 64-token blocks with allocation, copy-on-write prefix sharing, and eviction/preemption.
+- **Lazy initialization — `Weights::Get()`** (`src/model/weights.cpp`): quantized tensors dequantize on first access and the result is cached; `Raw()` hands out the packed form for the per-expert MoE path. Packed bytes are DMA-read into resident Metal buffers at startup (Metal IO command queue, with an mmap fallback); the dequantized forms materialize only on use.
+- **Pimpl — `Engine::Impl`** (`src/runtime/engine.h`): scheduler and session internals stay out of the public header.
+- **Composition root — `main.cpp`**: the only place that knows all concrete types. Everything else depends on the `IModel`, `ITokenizer`, and `ISampler` abstractions (dependency inversion). `SharedGpuStream` is a single GPU stream adopted process-wide — a de-facto singleton that exists because MLX command encoders are thread-local off the main thread.
+
 ## Key Design Decisions
 
 - **Run the tensor runtime on MLX.**
