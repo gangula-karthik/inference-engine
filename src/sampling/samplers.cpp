@@ -1,8 +1,5 @@
 #include "sampling/sampler.h"
 
-#include <algorithm>
-#include <cmath>
-#include <numeric>
 #include <random>
 #include <vector>
 
@@ -10,25 +7,15 @@ namespace {
 
 constexpr float kMaxLogit = 1e30f;
 
-std::vector<float> ToFloat32(const mx::array& logits) {
-    mx::array x = mx::astype(logits, mx::float32);
-    mx::eval(x);
-    const float* p = x.data<float>();
-    return std::vector<float>(p, p + x.size());
-}
-
-TokenId Argmax(const std::vector<float>& v) {
-    TokenId best = 0;
-    for (size_t i = 1; i < v.size(); ++i)
-        if (v[i] > v[best]) best = static_cast<TokenId>(i);
-    return best;
+// Sampling runs on the GPU; only the chosen token id (4 bytes) is read back,
+// instead of copying the 201K-entry logit vector to the host and sorting it.
+TokenId Argmax(const mx::array& logits) {
+    return mx::argmax(mx::astype(logits, mx::float32)).item<TokenId>();
 }
 
 class GreedySampler : public ISampler {
 public:
-    TokenId Sample(const mx::array& logits) override {
-        return Argmax(ToFloat32(logits));
-    }
+    TokenId Sample(const mx::array& logits) override { return Argmax(logits); }
 };
 
 class StochasticSampler : public ISampler {
@@ -37,53 +24,41 @@ public:
         : params_(params), rng_(seed.value_or(std::random_device{}())) {}
 
     TokenId Sample(const mx::array& logits) override {
-        std::vector<float> v = ToFloat32(logits);
-        if (v.empty()) return -1;
-        if (params_.top_k == 1) return Argmax(v);
+        if (logits.size() == 0) return -1;
+        if (params_.top_k == 1) return Argmax(logits);
 
-        for (float& x : v) {
-            x /= params_.temperature;
-            x = std::min(kMaxLogit, std::max(-kMaxLogit, x));
-        }
+        mx::array x = mx::clip(
+            mx::divide(mx::reshape(mx::astype(logits, mx::float32), {-1}),
+                       mx::array(params_.temperature, mx::float32)),
+            mx::array(-kMaxLogit, mx::float32), mx::array(kMaxLogit, mx::float32));
 
-        std::vector<int> order(v.size());
-        std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(),
-                         [&v](int a, int b) { return v[a] > v[b]; });
-        if (params_.top_k > 0 && static_cast<size_t>(params_.top_k) < order.size())
-            order.resize(static_cast<size_t>(params_.top_k));
-
-        float max_logit = v[order.front()];
-        std::vector<double> probs(order.size());
-        double z = 0.0;
-        for (size_t i = 0; i < order.size(); ++i) {
-            probs[i] = std::exp(static_cast<double>(v[order[i]] - max_logit));
-            z += probs[i];
-        }
-        for (double& p : probs) p /= z;
+        // Descending order; ties keep the lower index first.
+        mx::array order = mx::argsort(mx::negative(x));
+        const int vocab = x.size();
+        int keep = vocab;
+        if (params_.top_k > 0 && params_.top_k < vocab) keep = params_.top_k;
+        order = mx::slice(order, {0}, {keep});
+        mx::array probs = mx::softmax(mx::take(x, order, 0), std::vector<int>{-1});
 
         if (params_.top_p < 1.0f) {
-            double cum = 0.0;
-            size_t keep = 0;
-            while (keep < order.size()) {
-                cum += probs[keep];
-                ++keep;
-                if (cum >= params_.top_p) break;
-            }
-            order.resize(keep);
-            probs.resize(keep);
+            // Keep the smallest prefix whose mass reaches top_p (always >= 1).
+            mx::array before = mx::subtract(mx::cumsum(probs, 0), probs);
+            mx::array in_nucleus = mx::logical_or(
+                mx::less(before, mx::array(params_.top_p, mx::float32)),
+                mx::equal(mx::arange(keep), mx::array(0)));
+            probs = mx::where(in_nucleus, probs, mx::zeros_like(probs));
         }
 
-        double total = 0.0;
-        for (double p : probs) total += p;
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
-        double r = uni(rng_) * total;
-        double acc = 0.0;
-        for (size_t i = 0; i + 1 < order.size(); ++i) {
-            acc += probs[i];
-            if (r < acc) return static_cast<TokenId>(order[i]);
-        }
-        return static_cast<TokenId>(order.back());
+        // Inverse-CDF draw with a host RNG so seeded runs are reproducible.
+        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+        mx::array cdf = mx::cumsum(probs, 0);
+        mx::array target = mx::multiply(mx::array(uni(rng_), mx::float32),
+                                        mx::slice(cdf, {keep - 1}, {keep}));
+        mx::array kept = mx::sum(mx::greater(probs, mx::array(0.0f, mx::float32)));
+        mx::array pos = mx::minimum(
+            mx::sum(mx::less_equal(cdf, target)),
+            mx::subtract(kept, mx::array(1, mx::int32)));
+        return mx::take(order, pos, 0).item<TokenId>();
     }
 
 private:

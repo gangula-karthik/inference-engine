@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "model/attention.h"
+#include "model/linear.h"
 #include "model/moe.h"
 #include "model/ops.h"
 #include "model/sconv.h"
@@ -55,18 +56,22 @@ mx::array InklingModel::MessageController_(const std::string& prefix,
     mx::array hidden = mx::astype(
         mx::matmul(mx::astype(pair, down.dtype()), mx::transpose(down, {1, 0})),
         mx::float32);
-    mx::array forget =
-        mx::tanh(mx::matmul(hidden, mx::transpose(forget_w, {1, 0})));
-    mx::array gain = mx::tanh(mx::matmul(hidden, mx::transpose(gain_w, {1, 0})));
-    return mx::add(
-        mx::multiply(mx::subtract(mx::array(1.0f, mx::float32), forget), x),
-        mx::multiply(gain, message));
+    // (1 - tanh(f)) * x + tanh(g) * message, fused by compile.
+    static auto update = mx::compile([](const std::vector<mx::array>& in) {
+        mx::array forget = mx::tanh(in[0]);
+        mx::array gain = mx::tanh(in[1]);
+        return std::vector<mx::array>{mx::add(
+            mx::multiply(mx::subtract(mx::array(1.0f, mx::float32), forget), in[2]),
+            mx::multiply(gain, in[3]))};
+    });
+    return update({mx::matmul(hidden, mx::transpose(forget_w, {1, 0})),
+                   mx::matmul(hidden, mx::transpose(gain_w, {1, 0})), x, message})[0];
 }
 
 mx::array InklingModel::DecoderLayer_(int layer_idx, int visit,
                                       const mx::array& x,
                                       std::vector<mx::array>& blocks,
-                                      CacheView& cache,
+                                      const std::vector<Segment>& segs,
                                       const mx::array* messages) const {
     const std::string base =
         std::string(kModelPrefix) + "layers." + std::to_string(layer_idx) + ".";
@@ -114,10 +119,12 @@ mx::array InklingModel::DecoderLayer_(int layer_idx, int visit,
     mx::array q_in = qkv[0], k_in = qkv[1], v_in = qkv[2];
 
     Attention attn(config_, weights_, layer_idx);
-    mx::array attn_out = attn.Forward(q_in, k_in, v_in, cache, visit);
-    mx::array attn_conv =
-        ShortConvolution(attn_out, weights_.Get(base + "attn_sconv.conv.weight"),
-                         cache, visit, 2);
+    mx::array attn_out = attn.Forward(q_in, k_in, v_in, segs, visit);
+    mx::array attn_conv = ForEachSegment(segs, [&](const Segment& s) {
+        return ShortConvolution(Rows(attn_out, s),
+                                weights_.Get(base + "attn_sconv.conv.weight"),
+                                *s.cache, visit, 2);
+    });
     mx::array residual =
         is_boundary
             ? mx::astype(attn_conv, mx::float32)
@@ -146,24 +153,37 @@ mx::array InklingModel::DecoderLayer_(int layer_idx, int visit,
         fwd::RmsNorm(hidden,
                      weights_.Get(base + "post_attention_layernorm.weight"), eps),
         dtype));
-    mx::array mlp_conv =
-        ShortConvolution(moe_out, weights_.Get(base + "mlp_sconv.conv.weight"),
-                         cache, visit, 3);
+    mx::array mlp_conv = ForEachSegment(segs, [&](const Segment& s) {
+        return ShortConvolution(Rows(moe_out, s),
+                                weights_.Get(base + "mlp_sconv.conv.weight"),
+                                *s.cache, visit, 3);
+    });
     return mx::astype(mx::add(residual, mx::astype(mlp_conv, mx::float32)),
                       dtype);
 }
 
 mx::array InklingModel::Forward(const std::vector<TokenId>& tokens,
                                 CacheView& cache) {
-    const int length = static_cast<int>(tokens.size());
-    std::vector<int32_t> ids(tokens.begin(), tokens.end());
+    return ForwardBatch({SequenceInput{&tokens, &cache}}).front();
+}
+
+std::vector<mx::array> InklingModel::ForwardBatch(
+    const std::vector<SequenceInput>& batch) {
+    std::vector<int32_t> ids;
+    std::vector<Segment> segs;
+    for (const SequenceInput& in : batch) {
+        const int start = static_cast<int>(ids.size());
+        ids.insert(ids.end(), in.tokens->begin(), in.tokens->end());
+        segs.push_back({start, static_cast<int>(in.tokens->size()), in.cache});
+    }
+    const int length = static_cast<int>(ids.size());
     mx::array input_ids =
         mx::reshape(mx::array(ids.data(), mx::Shape{length}, mx::int32),
                     mx::Shape{1, length});
     const std::string mp = kModelPrefix;
 
     mx::array x = fwd::RmsNorm(
-        mx::take(weights_.Get(mp + "embed_tokens.weight"), input_ids, 0),
+        QEmbedding(weights_, mp + "embed_tokens", input_ids),
         weights_.Get(mp + "embed_norm.weight"), config_.rms_norm_eps);
 
     const std::vector<int> indices = config_.LayerIndices();
@@ -211,7 +231,7 @@ mx::array InklingModel::Forward(const std::vector<TokenId>& tokens,
         }
 
         if (capture_) captured_inputs_.push_back(x);
-        x = DecoderLayer_(index, visit, x, blocks, cache,
+        x = DecoderLayer_(index, visit, x, blocks, segs,
                           has_messages ? &messages : nullptr);
     }
 
@@ -223,18 +243,31 @@ mx::array InklingModel::Forward(const std::vector<TokenId>& tokens,
             config_.attn_res_normalize_values),
         0, -2);
     captured_pre_norm_ = h;
+    // Only each sequence's last position is returned: norm and project those
+    // rows alone instead of every prefill token (201K-wide lm_head per row).
+    if (segs.size() == 1) {
+        h = mx::slice(h, {0, length - 1, 0}, {h.shape(0), length, h.shape(2)});
+    } else {
+        std::vector<int32_t> last;
+        for (const Segment& s : segs) last.push_back(s.start + s.length - 1);
+        h = mx::take(h, mx::array(last.data(), {static_cast<int>(last.size())}, mx::int32),
+                     1);
+    }
 
     mx::array normalized =
         fwd::RmsNorm(h, weights_.Get(mp + "norm.weight"), config_.rms_norm_eps);
     mx::array h32 = mx::astype(
         mx::astype(normalized, weights_.Get(mp + "embed_norm.weight").dtype()),
         mx::float32);
-    // Mixed-dtype matmul promotes the accumulation to fp32, like the oracle's
-    // lm_head over BF16 weights, without materializing an fp32 copy.
-    mx::array logits = mx::matmul(
-        h32, mx::transpose(weights_.Get("language_model.lm_head.weight"), {1, 0}));
+    // fp32 rows through the packed 4-bit head, like the oracle's fast path
+    // (quantized affine head on FP32 rows); the head is never dequantized.
+    mx::array logits = QLinear(weights_, "language_model.lm_head", h32);
     logits = fwd::Softcap(logits, config_.final_logit_softcapping);
-    logits = mx::slice(logits, {0, length - 1, 0},
-                       {1, length, config_.unpadded_vocab_size});
-    return mx::reshape(logits, mx::Shape{config_.unpadded_vocab_size});
+    std::vector<mx::array> out;
+    for (int i = 0; i < static_cast<int>(segs.size()); ++i) {
+        out.push_back(mx::reshape(
+            mx::slice(logits, {0, i, 0}, {1, i + 1, config_.unpadded_vocab_size}),
+            mx::Shape{config_.unpadded_vocab_size}));
+    }
+    return out;
 }

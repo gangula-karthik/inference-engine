@@ -13,15 +13,21 @@ namespace fwd {
 //   (xf * minimum(threshold / (norm + 1e-6), 1.0)).astype(x.dtype)
 inline mx::array L2Clip(const mx::array& x, double threshold,
                         const mx::array* scale = nullptr) {
+    // Compiled once into a fused kernel; the threshold is an input so one
+    // compiled function serves every call site.
+    static auto clip = mx::compile([](const std::vector<mx::array>& in) {
+        const mx::array& xf = in[0];
+        mx::array norm = mx::sqrt(mx::sum(mx::square(xf), -1, true));
+        mx::array factor = mx::minimum(
+            mx::divide(in[1], mx::add(norm, mx::array(1e-6f, mx::float32))),
+            mx::array(1.0f, mx::float32));
+        return std::vector<mx::array>{mx::multiply(xf, factor)};
+    });
     const mx::Dtype dtype = x.dtype();
     mx::array xf = mx::astype(x, mx::float32);
     if (scale != nullptr) xf = mx::multiply(xf, mx::astype(*scale, mx::float32));
-    mx::array norm = mx::sqrt(mx::sum(mx::square(xf), -1, true));
-    mx::array factor = mx::minimum(
-        mx::array(static_cast<float>(threshold), mx::float32) /
-            mx::add(norm, mx::array(1e-6f, mx::float32)),
-        mx::array(1.0f, mx::float32));
-    return mx::astype(mx::multiply(xf, factor), dtype);
+    return mx::astype(
+        clip({xf, mx::array(static_cast<float>(threshold), mx::float32)})[0], dtype);
 }
 
 // tanh(logits / cap) * cap

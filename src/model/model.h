@@ -4,18 +4,38 @@
 #include "cache/kv_cache.h"
 #include "core/model_config.h"
 #include "core/types.h"
+#include "model/segments.h"
 #include "model/weights.h"
+
+// One sequence in a batched step: the tokens to run and the cache they extend.
+struct SequenceInput {
+    const std::vector<TokenId>* tokens;
+    CacheView* cache;
+};
 
 class IModel {
 public:
     virtual ~IModel() = default;
+    // Last-position logits (vocab,) for one sequence.
     virtual mx::array Forward(const std::vector<TokenId>& tokens, CacheView& cache) = 0;
+    // Last-position logits for each sequence, computed in one step. The
+    // default runs them one at a time.
+    virtual std::vector<mx::array> ForwardBatch(const std::vector<SequenceInput>& batch) {
+        std::vector<mx::array> out;
+        out.reserve(batch.size());
+        for (const SequenceInput& in : batch) out.push_back(Forward(*in.tokens, *in.cache));
+        return out;
+    }
 };
 
 class InklingModel : public IModel {
 public:
     InklingModel(const ModelConfig& config, Weights weights);
     mx::array Forward(const std::vector<TokenId>& tokens, CacheView& cache) override;
+    // Packs every sequence's tokens into one (1, N) batch: shared weights are
+    // read once per step, and only attention and short-conv state are split
+    // per sequence.
+    std::vector<mx::array> ForwardBatch(const std::vector<SequenceInput>& batch) override;
 
     // Test-only capture hooks: the input of every layer visit and the final
     // pre-norm hidden state. Enable with SetCapture(true) before Forward.
@@ -27,7 +47,8 @@ public:
 
 private:
     mx::array DecoderLayer_(int layer_idx, int visit, const mx::array& x,
-                            std::vector<mx::array>& blocks, CacheView& cache,
+                            std::vector<mx::array>& blocks,
+                            const std::vector<Segment>& segs,
                             const mx::array* messages) const;
     mx::array MessageController_(const std::string& prefix, const mx::array& x,
                                  const mx::array& message) const;

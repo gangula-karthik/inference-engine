@@ -3,6 +3,7 @@
 #include "cache/kv_cache.h"
 #include "core/model_config.h"
 #include "mlx/mlx.h"
+#include "model/segments.h"
 #include "model/weights.h"
 
 namespace mx = mlx::core;
@@ -16,6 +17,11 @@ public:
     mx::array Forward(const mx::array& x, const mx::array& key_input,
                       const mx::array& value_input, CacheView& cache,
                       int visit) const;
+    // Packed batch: x, key_input, value_input are (1, N, hidden) holding every
+    // segment's rows; each segment attends over its own cache.
+    mx::array Forward(const mx::array& x, const mx::array& key_input,
+                      const mx::array& value_input,
+                      const std::vector<Segment>& segs, int visit) const;
 
 private:
     const Weights& weights_;
