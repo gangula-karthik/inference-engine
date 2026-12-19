@@ -141,6 +141,9 @@ Each pattern below exists because it removed a concrete pain — nondeterministi
 - **Run the tensor runtime on MLX.**
   *Options:* MLX vs. PyTorch MPS or NumPy. MPS and NumPy lack native quantized matmul and `gather_qmm` for MoE routing.
   *Choice:* MLX. It targets Metal unified memory directly and runs looped MoE experts via `gather_qmm`.
+- **Stream weights into resident memory with a custom Metal IO loader.**
+  *Options:* mmap plus `newBufferWithBytesNoCopy` (zero load cost, but defers all 16 GiB into first-pass page faults) vs. MLX `mx::load` (`Load::eval_gpu` throws "Not implemented" on Metal) vs. a custom `MTL::IOCommandQueue` loader with per-shard coalesced reads.
+  *Choice:* The custom Metal IO loader. Each shard streams into one resident pool buffer in 1 GiB chunks, with the mmap path as a fallback when Metal IO is unavailable. Weights are resident before the first forward pass: load + prefill to first token drops from 12.0 s to ~7.8 s warm, and decode rises from 0.48–0.76 to 1.08–1.12 tok/s.
 - **Interleave 128-token prefill chunks with active decodes.**
   *Options:* Chunked prefill inside continuous batching vs. unchunked prefill or static batching. Unchunked prefill stalls active decodes for seconds, as `llama-server` shows.
   *Choice:* Continuous batching with 128-token chunks. One step takes ~236 ms, meeting the `p99 ITL ≤ 250 ms` target.
@@ -156,7 +159,34 @@ Each pattern below exists because it removed a concrete pain — nondeterministi
 
 ## Validation Against the Reference Implementation
 
+- **Loader equivalence.** Decode output tokens are bit-identical across all three weight-loading stages (mmap, per-tensor Metal IO, coalesced Metal IO): the first decode tokens are 200008, 371, 150409 in every configuration. The loader changes are pure I/O restructuring with no numerical effect on the model.
+
 ## Benchmarks
+
+All measurements below cover weight loading on an M4 Max (48 GB unified memory), taken with the `memprobe` harness (23-token prefill plus decode steps) against the 16.08 GiB 4-bit mixed-quant checkpoint (4 safetensors shards, 1,627 tensors). "Cold" means the page cache was evicted by allocating and touching ~38 GB of anonymous memory (passwordless `sudo purge` was unavailable) and measured immediately; "warm" means back-to-back `memprobe` runs, which is conservative — the probe's own ~24 GB peak partially evicts the 16 GiB file cache. Server startup was measured by polling `/health` from process start.
+
+### Weight loading
+
+| Metric | mmap | Metal IO per-tensor | Metal IO coalesced |
+|---|---|---|---|
+| Weight load, cold cache | 7.49 s | 2.72 s | 2.27 s |
+| Weight load, warm cache | 1.13 s | 1.65–1.95 s | 1.37–1.73 s |
+| Prefill 23 tokens, cold | 12.83 s | ~7.7 s | 6.4–7.0 s |
+| Prefill 23 tokens, warm | 10.91 s | 7.2–7.6 s | 6.0–6.4 s |
+| Decode throughput | 0.48–0.76 tok/s | 0.89–0.91 tok/s | 1.08–1.12 tok/s |
+| Load + prefill to first token, warm | 12.0 s | 9.5 s | ~7.8 s |
+| Memory after load / peak | — | 17.3 / 23.6 GB | 17.3 / 24.2 GB |
+| Server port answers | after full load | 2.66 s to health OK | ~0.02 s (loading), ready 0.55 s warm |
+
+The loader went through three measured stages:
+
+1. **mmap.** Tensors were mmap'd and wrapped with Metal's `newBufferWithBytesNoCopy`. The "load" moved zero bytes: the full 16 GiB was deferred into page faults served one at a time during the first forward pass, so the first prefill paid the entire I/O cost. The 1.13 s "warm load" was an illusion — no bytes moved, and the cost was hiding in prefill. That is why the table reports load + prefill to first token rather than load time alone.
+2. **Per-tensor Metal IO** (`be59b0e`). MLX's own `mx::load` with `Load::eval_gpu` throws "Not implemented" on Metal, so there was no off-the-shelf fast path. A custom loader on a high-priority concurrent `MTL::IOCommandQueue`, with one `MTL::IOFileHandle` per shard, issues one `loadBuffer` per tensor into MLX-allocator `StorageModeShared` buffers (built via the `array(allocator::Data, shape, dtype)` constructor). Weights became resident before the first forward pass; the safetensors module stays MLX-free, and the mmap path remains as a fallback.
+3. **Coalesced per-shard reads** (`d533096`). Profiling showed stage 2 was command-overhead-bound, not disk-bound: 1,627 per-tensor `loadBuffer` commands ran at 7–14 GB/s warm, while 4 large commands ran at 96–203 GB/s. Tensors are perfectly contiguous within each shard (verified from headers), so each shard now streams into a single MLX pool buffer, issued as 1 GiB chunks — Metal IO silently fails `loadBuffer` at sizes ≥ 2 GiB (found by binary-search probing), hence ~18 commands instead of 4. Aligned tensors are zero-copy views of the shard buffer (mirroring MLX's `unsafe_weak_copy`; a no-op deleter keeps the shard alive, and interior pointers are never returned to the allocator pool). The ~626 misaligned small tensors (<16 KB) get an aligned pool-buffer copy.
+
+The decode gain from stage 2 to 3 (0.9 → 1.1 tok/s) is allocator behavior, not I/O: 1,627 small pool allocations became 4 page-aligned ones. It costs ~0.6 GB of peak memory for the pool buffers. Cold load now sits at the SSD's sequential floor (~7 GB/s over 16 GiB), so no code change will make it materially faster; the real wins were warm-case throughput and moving cost out of the first user request. Decode output is bit-identical across all three stages, so the loader changes are pure I/O restructuring.
+
+**Server startup.** Since `eaaa83f`, the HTTP port binds before weights load: `/health` returns `{"status": "loading"}` and `/v1/*` return 503 until the engine is ready. The port answers ~20 ms after process start, so clients connect and wait on a well-defined status instead of retrying a refused connection.
 
 ## What I Skipped and Why
 
