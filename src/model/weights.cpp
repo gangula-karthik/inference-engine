@@ -447,6 +447,7 @@ bool LoadResident(SafetensorsArchive& archive,
                   std::map<std::string, mx::array>& out) {
   auto pool = mx::metal::new_scoped_memory_pool();
   MTL::Device* device = mx::metal::device(mx::Device::gpu).mtl_device();
+  if (device == nullptr) return false;
   NS::Error* error = nullptr;
   auto descriptor = NS::TransferPtr(MTL::IOCommandQueueDescriptor::alloc()->init());
   descriptor->setMaxCommandBufferCount(32);
@@ -481,11 +482,13 @@ bool LoadResident(SafetensorsArchive& archive,
     return ok;
   };
 
-  // loadBuffer rejects sizes at or above 2 GiB, so each shard's span is issued
-  // as 1 GiB chunks, one concurrent command buffer each.
+  // Metal IO loadBuffer (like macOS pread) rejects single reads > INT_MAX
+  // (at or above 2 GiB), so each shard's span is issued as 1 GiB chunks.
   constexpr uint64_t kChunk = 1ull << 30;
+  const uint64_t max_buf_len = device->maxBufferLength();
   std::map<size_t, uint64_t> span_begin;
   for (const auto& [file, file_names] : by_file) {
+    error = nullptr;
     auto handle = NS::TransferPtr(device->newIOHandle(
         NS::URL::fileURLWithPath(NS::String::string(
             archive.FilePath(file).c_str(), NS::UTF8StringEncoding)),
@@ -500,17 +503,20 @@ bool LoadResident(SafetensorsArchive& archive,
       max_end = std::max<uint64_t>(max_end, meta->data_offsets.second);
     }
     uint64_t span = max_end > min_off ? max_end - min_off : 0;
+    if (span > max_buf_len) return fail();
     auto shard = std::make_shared<ShardBuffer>(mx::allocator::Buffer(nullptr));
     try {
       if (span > 0) shard->buffer = mx::allocator::allocator().malloc(span);
     } catch (...) {
       return fail();
     }
+    if (span > 0 && shard->buffer.ptr() == nullptr) return fail();
     shards[file] = shard;
     span_begin[file] = base + min_off;
     for (uint64_t off = 0; off < span; off += kChunk) {
       uint64_t size = std::min(kChunk, span - off);
       auto chunk = NS::RetainPtr(queue->commandBuffer());
+      if (chunk.get() == nullptr) return fail();
       chunk->loadBuffer(static_cast<MTL::Buffer*>(shard->buffer.ptr()), off,
                         size, handle.get(), base + min_off + off);
       chunk->commit();
