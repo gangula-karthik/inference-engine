@@ -1,0 +1,32 @@
+# Study-only reference clone — never part of the engine
+vllm/
+
+# Understand-Anything knowledge graph artifacts
+.ua/
+.understand-anything/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Model checkpoints
+models/
+*.safetensors
+
+# Misc
+.DS_Store
+
+# Build
+build*/
+
+# Oracle reference (Apache-2.0 study copy) — not part of the engine
+oracle/
+
+# Subagent briefs
+.briefs/
+# Oracle execution harness
+.oracle-run/
+
+# Fetched dependencies
+.deps/

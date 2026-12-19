@@ -1,0 +1,53 @@
+#pragma once
+#include <deque>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+#include "core/types.h"
+#include "sampling/sampler.h"
+
+struct TokenEvent {
+    enum class Kind { Token, Done, Error };
+    Kind kind = Kind::Token;
+    TokenId token = -1;
+    std::string text;
+    std::string error;
+};
+
+struct Sequence {
+    RequestId request = 0;
+    SequenceId session = 0;
+    RequestState state = RequestState::Waiting;
+    std::vector<TokenId> prompt;
+    std::vector<TokenId> output;
+    size_t prefill_pos = 0;
+    size_t generated = 0;
+    int block_tokens = 64;
+    int visits = 1;
+    SamplingParams params;
+    std::unique_ptr<ISampler> sampler;
+    uint64_t last_used = 0;
+    std::deque<TokenEvent> events;
+
+    size_t CachedTokens() const { return prefill_pos + output.size(); }
+    size_t BlocksFor(size_t tokens) const;
+    bool NeedsBlock() const;
+    bool PromptDone() const;
+};
+
+inline size_t Sequence::BlocksFor(size_t tokens) const {
+    if (block_tokens <= 0 || tokens == 0) return tokens > 0 ? size_t(visits) : 0;
+    size_t per = (tokens + size_t(block_tokens) - 1) / size_t(block_tokens);
+    return size_t(visits > 0 ? visits : 1) * per;
+}
+
+inline bool Sequence::NeedsBlock() const {
+    if (block_tokens <= 0) return true;
+    // The last emitted token is not yet in the KV cache, so the cache holds
+    // CachedTokens() - 1 tokens; a fresh block is needed when that count is an
+    // exact multiple of the block size.
+    return CachedTokens() >= 1 && (CachedTokens() - 1) % size_t(block_tokens) == 0;
+}
+
+inline bool Sequence::PromptDone() const { return prefill_pos >= prompt.size(); }

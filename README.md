@@ -1,0 +1,150 @@
+# Inference-engine assessment
+
+## What is an inference engine?
+
+An inference engine is the runtime layer of an LLM. It loads the frozen
+weights of a trained model and uses them to generate output tokens. The
+engine does this work as efficiently as the hardware permits.
+
+Inference runs in these steps:
+
+1. The engine receives a prompt from the user.
+2. The tokenizer converts the prompt into token ids.
+3. The prefill stage runs one forward pass over all prompt tokens. This
+   pass fills the KV cache with the keys and values of every prompt
+   position. The engine uses the logits of the last position to select
+   the first output token.
+4. The decode stage generates one token at a time. Each step appends the
+   previous token id to the sequence, runs a forward pass over that one
+   token, and reuses the cached keys and values instead of recomputing
+   them. The pass produces a logits vector: one raw score per vocabulary
+   entry.
+5. The sampler converts the logits into a probability distribution with
+   softmax. Temperature, top-k, and top-p further filter this distribution in that order.
+6. The engine then decodes the selected id back into text and shows it to the
+   user.
+
+The decode loop repeats steps 4 through 6. It stops when the model emits
+the end-of-sequence (EOS) token, or when the output reaches the maximum
+token limit.
+
+## Requirements and Constraints
+
+**Goal:** Build an Apple Silicon inference engine from scratch for Inkling-2-Mini (24-layer looped MoE, 128 experts with top-8 routing, 21.5 GiB quantized) on a 48 GB M4 Max (40-core GPU, 546 GB/s, no CUDA). It serves up to 8 concurrent CLI users and differentiates on four guarantees: bounded tail latency (`p99 ITL ≤ 250 ms`), swap-free memory safety (`≤ 36 GiB` wired GPU cap), exact batched correctness, and live CLI telemetry.
+
+**Candidate:** How many users does the engine serve, and must latency stay bounded under mixed prefill and decode load?
+
+**Interviewer:** Up to 8 concurrent CLI users on one local engine server. Keep p99 inter-token latency at or below 250 ms even while another user prefills in the same step.
+
+**Candidate:** What hardware does it run on, and how much memory can the GPU use?
+
+**Interviewer:** A 48 GB M4 Max with a 40-core GPU and no CUDA. macOS caps GPU-wired memory near 36 GiB, and the engine must never swap.
+
+**Candidate:** Which model do we run, and how do we hold it in memory?
+
+**Interviewer:** Inkling-2-Mini, a 24-layer looped MoE with 128 experts and top-8 routing. Keep the checkpoint quantized in memory because full precision does not fit.
+
+**Candidate:** Is the chat multi-turn, and can users share prompt prefixes?
+
+**Interviewer:** Multi-turn, with 32K tokens of context per user. Keep each user's KV cache between turns and share common prefixes copy-on-write.
+
+**Candidate:** Should the output stream, and what telemetry must the CLI show?
+
+**Interviewer:** Stream token by token. Show live cache hits, memory usage, and inter-token latency per user.
+
+**Candidate:** Which sampling methods are required?
+
+**Interviewer:** Greedy, temperature, top-k, and top-p. Each request sets its own.
+
+**Candidate:** How do we prove the output is correct?
+
+**Interviewer:** Keep max |Δ logit| at or below 0.25 against the reference implementation. A request must produce identical tokens at batch 1 and at batch 8.
+
+### Functional requirements
+
+- Load quantized weights from safetensors files with a custom parser and keep them quantized in memory.
+- Run one engine server that serves concurrent CLI chat clients on the same machine.
+- Apply the model chat template, tokenize prompts, and execute the full Inkling-2-Mini forward pass (looped layers 6–17 × 3 passes, 128-expert top-8 MoE, local and global attention).
+- Batch requests with continuous batching: new requests join and finished requests leave at step boundaries.
+- Split long prompts into 128-token prefill chunks and interleave them with active decode steps.
+- Manage a hybrid KV cache: 1024-position ring buffers for local layers, and fixed-size paged blocks with copy-on-write (CoW) shared prefixes for global and looped layers.
+- Keep each user's KV cache between turns so new turns prefill only new tokens, and evict the least recently active idle session when the KV pool fills.
+- Enforce a hard 36 GiB wired GPU admission limit with tiled prefill to bound peak activations; queue new requests when batch or memory limits are full.
+- Sample per request with greedy, temperature, top-k, or top-p, and stream tokens until EOS or the token limit.
+- Display live per-request CLI telemetry: cached/prefix-hit tokens, KV block usage, active/peak GPU memory, TTFT, and p50/p99 ITL.
+
+### Non-functional requirements
+
+- **Tail latency (headline): p99 ITL ≤ 250 ms while another user prefills.** Each prefill token takes ~1.6 ms (9.6 GFLOP at ~6 TFLOPS sustained), and an 8-user decode step takes ~31 ms. One 128-token chunk takes `128 × 1.6 + 31 ≈ 236 ms`, preventing multi-second decode freezes.
+- **Memory: ≤ 36 GiB wired GPU memory, zero swap.** macOS caps GPU-wired memory at ~75% of 48 GiB. The budget allocates 21.5 GiB to weights, ≤ 4 GiB to bounded activations and tiled prefill peak, and 10.5 GiB to the KV pool (1.16 GiB/seq at 32K tokens; 288 MiB at 4K).
+- **Concurrency: 8 active sequences.** Memory fits 9 sequences at full 32K context (`10.5 ÷ 1.16`), and the decode speed target holds up to 12. Users beyond 8 wait in the queue.
+- **Decode speed: ≥ 25 tokens/s per user at 8 users.** Each step reads 3.9 GB of shared weights plus ~40% of experts (`1 − (1 − 8/128)⁸`), totaling 17.1 GB/step. At 546 GB/s, the hardware ceiling is 32 tokens/s per user.
+- **Aggregate throughput: ≥ 200 tokens/s at 8 users.** `8 × 25 = 200 tokens/s`, against a 255 tokens/s ceiling (`2.8×` the 92 tokens/s single-user ceiling, below a dense model's ~8× because each user activates different experts).
+- **Time to first token: ≤ 1 s for a 512-token turn under load.** A 512-token turn needs 4 chunks of 128 tokens at ~236 ms per step (`≈ 0.95 s`).
+- **Correctness: max |Δ logit| ≤ 0.25 vs. reference and exact batch parity.** Logits softcap at ±30, where bf16 spacing is 0.125 (2 ULP steps). A request must produce identical tokens at `batch=1` and `batch=8`.
+
+## Architecture Overview
+
+![alt text](image-1.png)
+
+The engine server has three stages: the input processor, the engine core, and the output processor. The engine core runs one step per loop. In each step, the scheduler selects a batch, and the model executor runs it. 
+
+![alt text](image-2.png)
+
+The KV cache has two parts. The KV index and KV memory. The metadata is on the CPU side and includes a free block queue, prefix hashes, and one block table per user. A physical pool is split into fixed-size blocks (each holds K and V for N tokens of one layer visit). A sequence's cache is not one contiguous tensor, it's a chain of blocks. The block table is that chain as a list of integers. Free block queue  is a queue of physical block IDs that are unallocated. Allocation pops from the front and freeing pushes to the back. It evicts the least-recently-active idle session and decrements refecounts on its blocks. Prefix hash table maps hash(token sequence of a block chain) to the last physical block of that chain. The key is a rolling hash over all tokens covered so far, not just the current block, so a hit means that everything up to here is already computed and identical.
+
+The KV memory holds the key and value tensors on the GPU side. On Apple Silicon, both parts use the same unified memory. Global + looped layers → paged blocks. These attend over the full context, so nothing can be discarded. K/V live in fixed-size blocks shaped `[block_tokens, n_kv_heads, head_dim]` — one K block and one V block per layer visit. The looped layers run 3 passes, and each pass attends with different weights, so each pass needs its *own* K/V: the cache key is `(layer, pass_id, position)`, which is why the block tables are keyed that way and why the pool is sized at 10.5 GiB.
+
+**Local layers → ring buffer, 1024 slots.** These layers only ever look back at the last 1024 positions (short-conv / local attention). Storing more than 1024 positions is pure waste, so instead of blocks there's a fixed circular array: write K/V at `position mod 1024`, overwriting the entry that just fell out of the window. No allocation, no block table, no eviction — the buffer is allocated once per user and O(1) forever. That's the "1.2 GiB instead of 6 GiB at 32K" trade-off.
+
+## Component Design
+
+### Scheduler and Admission Guard
+
+On every engine step, the scheduler protects active decodes first, checks the 36 GiB wired GPU cap before admitting queued requests, and slices uncached prompts into 128-token chunks.
+
+![alt text](image-3.png)
+
+### Hybrid KV Cache
+
+Local attention layers store keys and values in fixed 1024-position ring buffers, while global and looped layers share read-only prefix blocks copy-on-write from a 10.5 GiB physical pool.
+
+![alt text](image-4.png)
+
+### Model Forward Pass (Looped MoE and Tiled Prefill)
+
+Each step runs 48 layer applications across layers 0–5, three passes of looped layers 6–17, and layers 18–23 using tiled prefill and expert-sorted `gather_qmm`.
+
+![alt text](image-5.png)
+
+### Sampling, Streaming, and Telemetry
+
+The sampler filters only last-position logits per request, checks stop conditions, holds incomplete UTF-8 byte sequences, and streams text alongside live latency and cache counters.
+
+![alt text](image-6.png)
+
+## Key Design Decisions
+
+- **Run the tensor runtime on MLX.**
+  *Options:* MLX vs. PyTorch MPS or NumPy. MPS and NumPy lack native quantized matmul and `gather_qmm` for MoE routing.
+  *Choice:* MLX. It targets Metal unified memory directly and runs looped MoE experts via `gather_qmm`.
+- **Interleave 128-token prefill chunks with active decodes.**
+  *Options:* Chunked prefill inside continuous batching vs. unchunked prefill or static batching. Unchunked prefill stalls active decodes for seconds, as `llama-server` shows.
+  *Choice:* Continuous batching with 128-token chunks. One step takes ~236 ms, meeting the `p99 ITL ≤ 250 ms` target.
+- **Split the KV cache into local ring buffers and a global paged CoW pool.**
+  *Options:* 1024-position local rings plus global paged blocks with copy-on-write vs. contiguous growing tensors per sequence.
+  *Choice:* The hybrid KV cache. It cuts 32K-token KV from ~6 GiB to 1.16 GiB per user and stores shared prefixes once across concurrent users.
+- **Enforce a hard 36 GiB admission guard and tiled prefill peak bounding.**
+  *Options:* Hard admission checks plus tiled prefill vs. unbounded allocation. Unbounded allocation triggers macOS swap and lets peak activations evict KV blocks on long relative-attention prompts.
+  *Choice:* Admission guard plus tiled prefill. It keeps peak activations at ≤ 4 GiB and guarantees zero swap.
+- **Retain KV across turns and expose live CLI telemetry.**
+  *Options:* Per-user KV retention with LRU eviction plus live CLI metrics vs. re-prefilling history and inspecting debug logs.
+  *Choice:* Retention plus telemetry. Repeat-turn TTFT stays under 1 s, and users see cache hit rate, memory headroom, and ITL directly.
+
+## Validation Against the Reference Implementation
+
+## Benchmarks
+
+## What I Skipped and Why
+
+## References
