@@ -77,7 +77,6 @@ private:
     ChatTemplate* chat_ = nullptr;
     std::unique_ptr<ChatTemplate> owned_chat_;
     std::vector<ChatMessage> history_;
-    std::vector<TokenId> session_tokens_;
     std::optional<SequenceId> session_id_;
     TextDecoder decoder_;
     int last_turn_tokens_ = 0;

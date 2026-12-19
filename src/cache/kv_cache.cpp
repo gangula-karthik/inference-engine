@@ -4,11 +4,8 @@
 
 namespace {
 
-int NextCap(int cap) {
-    if (cap < 4096) return 4096;
-    if (cap < 16384) return 16384;
-    if (cap < 32768) return 32768;
-    return cap + 16384;
+int RoundUp(int n, int step) {
+    return (n + step - 1) / step * step;
 }
 
 }  // namespace
@@ -58,73 +55,191 @@ size_t KVCache::RingBlocks() const {
     return (bytes + pool_.BlockBytes() - 1) / pool_.BlockBytes();
 }
 
+size_t KVCache::SlabBlocks() const {
+    return slab_charge_.size();
+}
+
+// The slab's capacity is charged to the pool one block per BlockTokens()
+// positions, so admission sees the bytes the slab really holds.
+void KVCache::ChargeSlab(int cap) {
+    if (pool_.BlockBytes() == 0 || pool_.BlockTokens() <= 0) return;
+    const size_t want = static_cast<size_t>(cap / pool_.BlockTokens());
+    std::vector<int> ids;
+    while (slab_charge_.size() + ids.size() < want) {
+        const int id = pool_.Acquire();
+        if (id < 0) {
+            for (int r : ids) pool_.Release(r);
+            throw std::runtime_error("KV block pool exhausted");
+        }
+        ids.push_back(id);
+    }
+    slab_charge_.insert(slab_charge_.end(), ids.begin(), ids.end());
+}
+
 void KVCache::GrowSlab(int cap, mx::Dtype dtype) {
-    mx::array nk = mx::zeros({global_visits_, n_kv_, cap, head_dim_}, dtype);
-    mx::array nv = mx::zeros({global_visits_, n_kv_, cap, head_dim_}, dtype);
+    ChargeSlab(cap);
+    // One spare row past the logical capacity stays zero: the sink row.
+    mx::array nk = mx::zeros({global_visits_, n_kv_, cap + 1, head_dim_}, dtype);
+    mx::array nv = mx::zeros({global_visits_, n_kv_, cap + 1, head_dim_}, dtype);
     if (slab_k_.size() > 0) {
         nk = mx::slice_update(std::move(nk), slab_k_, {0, 0, 0, 0},
-                              {global_visits_, n_kv_, slab_cap_, head_dim_});
+                              {global_visits_, n_kv_, slab_cap_ + 1, head_dim_});
         nv = mx::slice_update(std::move(nv), slab_v_, {0, 0, 0, 0},
-                              {global_visits_, n_kv_, slab_cap_, head_dim_});
+                              {global_visits_, n_kv_, slab_cap_ + 1, head_dim_});
     }
     slab_k_ = std::move(nk);
     slab_v_ = std::move(nv);
     slab_cap_ = cap;
 }
 
+// Matches mlx-lm's RotatingKVCache: a chunk of L queries attends over the
+// window - 1 keys before it plus its own L keys, so every query sees a full
+// window. The ring keeps the last window - 1 keys in chronological order;
+// attention's banded mask drops keys a given query is too far from.
 KvPair KVCache::AppendRing(RingVisit& ring, const mx::array& k,
                            const mx::array& v) {
     if (k.shape(0) != 1) throw std::runtime_error("batched append unsupported");
     const int length = k.shape(1);
-    if (ring.k.size() == 0) {
-        ring.k = mx::zeros({1, n_kv_, ring_cap_, head_dim_}, k.dtype());
-        ring.v = mx::zeros({1, n_kv_, ring_cap_, head_dim_}, v.dtype());
-    }
     const int window = config_.sliding_window_size;
-    const int take = std::min(length, ring_cap_);
-    if (ring.end + take > ring_cap_) {
-        const int keep = std::min({ring.end, window, ring_cap_ - take});
-        if (zero_tail_.size() == 0)
-            zero_tail_ = mx::zeros({1, n_kv_, ring_cap_, head_dim_}, k.dtype());
-        auto compact = [&](mx::array& buf) {
-            return mx::concatenate(
-                {mx::slice(buf, {0, 0, ring.end - keep, 0},
-                           {1, n_kv_, ring.end, head_dim_}),
-                 mx::slice(zero_tail_, {0, 0, 0, 0},
-                           {1, n_kv_, ring_cap_ - keep, head_dim_})},
-                2);
-        };
-        ring.k = compact(ring.k);
-        ring.v = compact(ring.v);
-        ring.end = keep;
+    // Buffers hold ring_cap_ + 1 rows; rows at and past ring.end are always
+    // zero, so the row at ring.end doubles as the attention sink row.
+    const int rows = ring_cap_ + 1;
+    if (ring.k.size() == 0) {
+        ring.k = mx::zeros({1, n_kv_, rows, head_dim_}, k.dtype());
+        ring.v = mx::zeros({1, n_kv_, rows, head_dim_}, v.dtype());
     }
-    const int src_start = length - take;
+    // Invariant: ring.end >= hist, and [ring.end - hist, ring.end) holds the
+    // most recent hist keys.
+    const int hist = static_cast<int>(std::min<long>(ring.total, window - 1));
+    auto heads = [&](const mx::array& a, int from) {  // [1, L, H, D] -> [1, H, L', D]
+        return mx::transpose(
+            mx::slice(a, {0, from, 0, 0}, {1, length, n_kv_, head_dim_}),
+            {0, 2, 1, 3});
+    };
+    auto recent = [&](const mx::array& buf, int n) {
+        return mx::slice(buf, {0, 0, ring.end - n, 0},
+                         {1, n_kv_, ring.end, head_dim_});
+    };
+    auto with_sink = [&](const mx::array& buf, int n) {
+        return mx::slice(buf, {0, 0, ring.end - n, 0},
+                         {1, n_kv_, ring.end + 1, head_dim_});
+    };
+
+    if (hist + length > ring_cap_) {
+        // Chunk longer than the ring can hold next to its history (one-shot
+        // prompts over window + 1 tokens): attend over history + chunk
+        // directly, then restart the ring from the chunk's tail.
+        auto direct = [&](const mx::array& buf, const mx::array& a) {
+            mx::array sink = mx::zeros({1, n_kv_, 1, head_dim_}, a.dtype());
+            if (hist == 0) return mx::concatenate({heads(a, 0), sink}, 2);
+            return mx::concatenate({recent(buf, hist), heads(a, 0), sink}, 2);
+        };
+        KvPair out{direct(ring.k, k), direct(ring.v, v)};
+        const int take = std::min(length, ring_cap_);
+        auto restart = [&](const mx::array& a) {
+            return mx::slice_update(
+                mx::zeros({1, n_kv_, rows, head_dim_}, a.dtype()),
+                heads(a, length - take), {0, 0, 0, 0},
+                {1, n_kv_, take, head_dim_});
+        };
+        ring.k = restart(k);
+        ring.v = restart(v);
+        ring.end = take;
+        ++ring.epoch;
+        ring.total += length;
+        return out;
+    }
+
+    if (ring.end + length > ring_cap_) CompactRing(ring, hist);
     auto write = [&](mx::array& buf, const mx::array& a) {
-        buf = mx::slice_update(
-            std::move(buf),
-            mx::transpose(mx::slice(a, {0, src_start, 0, 0},
-                                    {1, length, n_kv_, head_dim_}),
-                          {0, 2, 1, 3}),
-            {0, 0, ring.end, 0}, {1, n_kv_, ring.end + take, head_dim_});
+        buf = mx::slice_update(std::move(buf), heads(a, 0), {0, 0, ring.end, 0},
+                               {1, n_kv_, ring.end + length, head_dim_});
     };
     write(ring.k, k);
     write(ring.v, v);
-    ring.end += take;
+    ring.end += length;
     ring.total += length;
-    const int size = static_cast<int>(std::min<long>(ring.total, window));
-    auto view = [&](mx::array& buf) {
-        return mx::slice(buf, {0, 0, ring.end - size, 0},
-                         {1, n_kv_, ring.end, head_dim_});
+    return KvPair{with_sink(ring.k, hist + length), with_sink(ring.v, hist + length)};
+}
+
+// Moves the last `keep` rows to the front of a fresh, otherwise-zero buffer.
+void KVCache::CompactRing(RingVisit& ring, int keep) {
+    const int rows = ring_cap_ + 1;
+    if (zero_tail_.size() == 0)
+        zero_tail_ = mx::zeros({1, n_kv_, rows, head_dim_}, ring.k.dtype());
+    auto compact = [&](const mx::array& buf) {
+        return mx::concatenate(
+            {mx::slice(buf, {0, 0, ring.end - keep, 0}, {1, n_kv_, ring.end, head_dim_}),
+             mx::slice(zero_tail_, {0, 0, 0, 0}, {1, n_kv_, rows - keep, head_dim_})},
+            2);
     };
-    return KvPair{view(ring.k), view(ring.v)};
+    ring.k = compact(ring.k);
+    ring.v = compact(ring.v);
+    ring.end = keep;
+    ++ring.epoch;
+}
+
+// Zeroes rows [from, to) of buf along axis 2 within index dim0 of axis 0,
+// restoring the invariant that rows past the live end are zero.
+void KVCache::ZeroRows(mx::array& buf, int dim0, int from, int to) {
+    if (to <= from) return;
+    buf = mx::slice_update(
+        std::move(buf), mx::zeros({1, n_kv_, to - from, head_dim_}, buf.dtype()),
+        {dim0, 0, from, 0}, {dim0 + 1, n_kv_, to, head_dim_});
+}
+
+void KVCache::Checkpoint() {
+    const int window = config_.sliding_window_size;
+    for (auto& ring : rings_) {
+        if (ring.k.size() == 0) continue;
+        if (ring_cap_ - ring.end < window + 1)
+            CompactRing(ring, static_cast<int>(std::min<long>(ring.total, window - 1)));
+    }
+    ring_marks_.clear();
+    for (const auto& ring : rings_) ring_marks_.push_back({ring.end, ring.total, ring.epoch});
+    slab_marks_ = global_totals_;
+    conv_marks_ = conv_states_;  // immutable arrays: copying handles is free
+    mark_tokens_ = order_.empty() ? 0 : Offset(0);
+}
+
+size_t KVCache::CheckpointTokens() const {
+    if (mark_tokens_ <= 0) return 0;
+    for (size_t i = 0; i < rings_.size(); ++i)
+        if (rings_[i].epoch != ring_marks_[i].epoch) return 0;
+    return static_cast<size_t>(mark_tokens_);
+}
+
+bool KVCache::Rollback() {
+    if (CheckpointTokens() == 0) return false;
+    for (size_t i = 0; i < rings_.size(); ++i) {
+        RingVisit& ring = rings_[i];
+        const RingMark& mark = ring_marks_[i];
+        if (ring.k.size() > 0) {
+            ZeroRows(ring.k, 0, mark.end, ring.end);
+            ZeroRows(ring.v, 0, mark.end, ring.end);
+        }
+        ring.end = mark.end;
+        ring.total = mark.total;
+    }
+    for (int slot = 0; slot < global_visits_; ++slot) {
+        if (slab_k_.size() > 0) {
+            ZeroRows(slab_k_, slot, int(slab_marks_[slot]), int(global_totals_[slot]));
+            ZeroRows(slab_v_, slot, int(slab_marks_[slot]), int(global_totals_[slot]));
+        }
+        global_totals_[slot] = slab_marks_[slot];
+    }
+    conv_states_ = conv_marks_;
+    return true;
 }
 
 KvPair KVCache::AppendSlab(int slot, const mx::array& k, const mx::array& v) {
     if (k.shape(0) != 1) throw std::runtime_error("batched append unsupported");
     const int length = k.shape(1);
-    if (slab_cap_ == 0) GrowSlab(1024, k.dtype());
-    while (global_totals_[slot] + length > slab_cap_)
-        GrowSlab(NextCap(slab_cap_), k.dtype());
+    const long needed = global_totals_[slot] + length;
+    if (needed > slab_cap_) {
+        const int step = pool_.BlockTokens() > 0 ? pool_.BlockTokens() : 64;
+        GrowSlab(RoundUp(static_cast<int>(needed), step), k.dtype());
+    }
     const int pos = static_cast<int>(global_totals_[slot]);
     auto write = [&](mx::array& slab, const mx::array& a) {
         slab = mx::slice_update(
@@ -136,8 +251,8 @@ KvPair KVCache::AppendSlab(int slot, const mx::array& k, const mx::array& v) {
     global_totals_[slot] += length;
     auto view = [&](mx::array& slab) {
         return mx::slice(slab, {slot, 0, 0, 0},
-                         {slot + 1, n_kv_, static_cast<int>(global_totals_[slot]),
-                          head_dim_});
+                         {slot + 1, n_kv_,
+                          static_cast<int>(global_totals_[slot]) + 1, head_dim_});
     };
     return KvPair{view(slab_k_), view(slab_v_)};
 }
@@ -189,42 +304,9 @@ void KVCache::Eval() {
     if (!arrays.empty()) mx::eval(std::move(arrays));
 }
 
-bool KVCache::OnGroupComplete(uint64_t hash) {
-    if (global_visits_ == 0) return true;
-    const int bt = pool_.BlockTokens();
-    long min_total = global_totals_[0];
-    for (long t : global_totals_) min_total = std::min(min_total, t);
-    if (static_cast<long>(groups_done_ + 1) * bt > min_total) return false;
-    const int g = groups_done_;
-    int id = pool_.FindHashed(hash);
-    if (id < 0) {
-        id = pool_.Acquire();
-        if (id < 0) return false;
-        auto seg = [&](mx::array& slab, int slot) {
-            return mx::reshape(
-                mx::slice(slab, {slot, 0, g * bt, 0},
-                          {slot + 1, n_kv_, (g + 1) * bt, head_dim_}),
-                {1, 1, n_kv_, bt, head_dim_});
-        };
-        std::vector<mx::array> parts;
-        parts.reserve(global_visits_);
-        for (int s = 0; s < global_visits_; ++s)
-            parts.push_back(mx::concatenate({seg(slab_k_, s), seg(slab_v_, s)}, 1));
-        mx::array snap = mx::concatenate(std::move(parts), 0);
-        snap.eval();
-        pool_.kv(id) = std::move(snap);
-        pool_.IndexHash(hash, id);
-    } else {
-        pool_.Retain(id);
-    }
-    owned_.push_back(id);
-    groups_done_ = g + 1;
-    return true;
-}
-
 void KVCache::Release() {
-    for (int id : owned_) pool_.Release(id);
-    owned_.clear();
+    for (int id : slab_charge_) pool_.Release(id);
+    slab_charge_.clear();
     for (int id : ring_charge_) pool_.Release(id);
     ring_charge_.clear();
     ring_charged_ = false;
@@ -238,7 +320,10 @@ void KVCache::Release() {
     slab_v_ = EmptyArray();
     slab_cap_ = 0;
     global_totals_.assign(global_visits_, 0);
-    groups_done_ = 0;
+    mark_tokens_ = -1;
+    ring_marks_.clear();
+    slab_marks_.clear();
+    conv_marks_.clear();
     for (auto& states : conv_states_) {
         for (auto& a : states) a = mx::array({}, mx::float32);
         states.clear();
@@ -246,5 +331,5 @@ void KVCache::Release() {
 }
 
 size_t KVCache::NumBlocks() const {
-    return owned_.size() + ring_charge_.size();
+    return slab_charge_.size() + ring_charge_.size();
 }

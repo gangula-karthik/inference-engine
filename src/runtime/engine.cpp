@@ -24,12 +24,11 @@ struct Engine::Impl {
     uint64_t next_request = 1;
     uint64_t next_session = 1;
     uint64_t step_clock = 0;
+    bool serial_next_ = false;
 
     struct SessionRecord {
         std::unique_ptr<Session> session;
         std::vector<TokenId> cached_tokens;
-        uint64_t prefix_hash = 0;
-        size_t groups_hashed = 0;
         int active = 0;
     };
     std::map<SequenceId, SessionRecord> sessions;
@@ -103,8 +102,56 @@ struct Engine::Impl {
         Sequence* seq = it->second.front();
         it->second.pop_front();
         if (it->second.empty()) blocked.erase(it);
+        ResolvePrompt(seq);
         waiting.push_back(seq);
         sessions[sid].active = 1;
+    }
+
+    // Tokens whose K/V the session's cache actually holds. cached_tokens can
+    // be one longer: a turn's last sampled token is emitted without a forward.
+    size_t KvTokens(SessionRecord& rec) {
+        if (rec.cached_tokens.empty()) return 0;
+        return std::min(rec.cached_tokens.size(),
+                        size_t(std::max(0, rec.session->cache().Offset(0))));
+    }
+
+    struct Reuse {
+        size_t tokens = 0;      // prompt tokens whose K/V can be kept
+        bool rollback = false;  // true: restore the prompt-end checkpoint first
+    };
+
+    // How much of `prompt` the session's KV can serve. Reuse needs at least
+    // one new token to produce logits from.
+    Reuse ReusablePrefix(SessionRecord& rec, const std::vector<TokenId>& prompt) {
+        auto covers = [&](size_t n) {
+            return n > 0 && n < prompt.size() && n <= rec.cached_tokens.size() &&
+                   std::equal(rec.cached_tokens.begin(), rec.cached_tokens.begin() + n,
+                              prompt.begin());
+        };
+        const size_t kv = KvTokens(rec);
+        if (covers(kv)) return {kv, false};
+        // The reply usually comes back re-rendered (thinking stripped), so fall
+        // back to the end of the previous prompt.
+        const size_t mark = rec.session->cache().CheckpointTokens();
+        if (mark < kv && covers(mark)) return {mark, true};
+        return {};
+    }
+
+    // Prompts are whole conversations. Keep the K/V the session holds for a
+    // prefix of the prompt and prefill only the rest; otherwise drop it and
+    // start over.
+    void ResolvePrompt(Sequence* seq) {
+        SessionRecord& rec = sessions[seq->session];
+        Reuse reuse = ReusablePrefix(rec, seq->prompt);
+        if (reuse.rollback && !rec.session->cache().Rollback()) reuse = {};
+        if (reuse.tokens > 0) {
+            rec.cached_tokens.resize(reuse.tokens);
+            seq->prompt.erase(seq->prompt.begin(), seq->prompt.begin() + reuse.tokens);
+        } else if (!rec.cached_tokens.empty()) {
+            rec.session->cache().Release();
+            rec.cached_tokens.clear();
+        }
+        seq->reused_tokens = reuse.tokens;
     }
 
     void EvictSession(SequenceId sid) {
@@ -138,8 +185,6 @@ struct Engine::Impl {
         full.insert(full.end(), seq->prompt.begin() + seq->prefill_pos, seq->prompt.end());
         seq->prompt = std::move(full);
         rec.cached_tokens.clear();
-        rec.prefix_hash = 0;
-        rec.groups_hashed = 0;
         seq->output.clear();
         seq->prefill_pos = 0;
         seq->state = RequestState::Waiting;
@@ -209,64 +254,104 @@ struct Engine::Impl {
         }
     }
 
-    void AdvanceGroups(SessionRecord& rec) {
-        if (block_tokens <= 0) return;
-        const size_t bt = size_t(block_tokens);
-        while ((rec.groups_hashed + 1) * bt <= rec.cached_tokens.size()) {
-            const TokenId* ids = rec.cached_tokens.data() + rec.groups_hashed * bt;
-            const uint64_t h = HashTokens(rec.prefix_hash, ids, bt);
-            if (!rec.session->cache().OnGroupComplete(h)) break;
-            rec.prefix_hash = h;
-            rec.groups_hashed++;
+    // One sequence's share of a step: the tokens it feeds and the blocks
+    // reserved for them.
+    struct Work {
+        Sequence* seq;
+        std::vector<TokenId> slice;
+        size_t need;
+    };
+
+    // Picks seq's tokens for this step and reserves its blocks on top of the
+    // `reserved` blocks already promised to earlier sequences in the step.
+    std::optional<Work> Prepare(Sequence* seq, int chunk, size_t reserved) {
+        if (seq->state != RequestState::Prefilling && seq->state != RequestState::Decoding)
+            return std::nullopt;
+        SessionRecord& rec = sessions[seq->session];
+        const size_t cached = rec.cached_tokens.size();
+        Work w{seq, {}, 0};
+        if (seq->state == RequestState::Prefilling) {
+            const size_t start = seq->prefill_pos;
+            const size_t len = std::min(size_t(std::max(0, chunk)), seq->prompt.size() - start);
+            if (len == 0) return std::nullopt;
+            w.slice.assign(seq->prompt.begin() + start, seq->prompt.begin() + start + len);
+            w.need = BlocksFor(cached + len) - BlocksFor(cached);
+        } else {
+            if (seq->output.empty()) return std::nullopt;
+            w.slice.assign(1, seq->output.back());
+            // cached includes the pending token (not yet in KV): real KV = cached - 1.
+            const size_t real_kv = cached > 0 ? cached - 1 : 0;
+            w.need = BlocksFor(real_kv + 1) - BlocksFor(real_kv);
         }
+        if (!EnsureBlocks(reserved + w.need, seq)) {
+            if (running.size() <= 1 && !EvictLruIdle(seq->session))
+                Finish(seq, TokenEvent::Kind::Error, -1, "kv pool exhausted");
+            return std::nullopt;
+        }
+        return w;
     }
 
-    void Execute(Sequence* seq, int chunk) {
-        if (seq->state != RequestState::Prefilling && seq->state != RequestState::Decoding) return;
+    // Book-keeping after the forward pass that consumed w.slice.
+    void Complete(const Work& w, const mx::array& logits) {
+        Sequence* seq = w.seq;
         SessionRecord& rec = sessions[seq->session];
-        size_t cached = rec.cached_tokens.size();
-        size_t need;
-        std::vector<TokenId> slice;
         if (seq->state == RequestState::Prefilling) {
-            size_t start = seq->prefill_pos;
-            size_t len = std::min(size_t(std::max(0, chunk)), seq->prompt.size() - start);
-            if (len == 0) return;
-            slice.assign(seq->prompt.begin() + start, seq->prompt.begin() + start + len);
-            need = BlocksFor(cached + len) - BlocksFor(cached);
-            if (!EnsureBlocks(need, seq)) {
-                if (running.size() <= 1 && !EvictLruIdle(seq->session))
-                    Finish(seq, TokenEvent::Kind::Error, -1, "kv pool exhausted");
-                return;
-            }
-            auto logits = RunForward(seq, slice, need);
-            if (!logits) return;
-            seq->prefill_pos += len;
-            rec.cached_tokens.insert(rec.cached_tokens.end(), slice.begin(), slice.end());
-            AdvanceGroups(rec);
+            seq->prefill_pos += w.slice.size();
+            rec.cached_tokens.insert(rec.cached_tokens.end(), w.slice.begin(), w.slice.end());
             if (seq->PromptDone()) {
+                rec.session->cache().Checkpoint();
                 seq->state = RequestState::Decoding;
-                EmitToken(seq, seq->sampler->Sample(*logits));
+                EmitToken(seq, seq->sampler->Sample(logits));
             } else {
                 rec.session->cache().Eval();
             }
         } else {
-            if (seq->output.empty()) return;
-            slice.assign(1, seq->output.back());
-            // cached includes the pending token (not yet in KV): real KV = cached - 1.
-            size_t real_kv = cached > 0 ? cached - 1 : 0;
-            need = BlocksFor(real_kv + 1) - BlocksFor(real_kv);
-            if (!EnsureBlocks(need, seq)) {
-                if (running.size() <= 1 && !EvictLruIdle(seq->session))
-                    Finish(seq, TokenEvent::Kind::Error, -1, "kv pool exhausted");
-                return;
-            }
-            auto logits = RunForward(seq, slice, need);
-            if (!logits) return;
-            // Hash groups before EmitToken: the pending token is not in the KV
-            // slab yet, so a group ending on it must not be consumed early.
-            AdvanceGroups(rec);
-            EmitToken(seq, seq->sampler->Sample(*logits));
+            EmitToken(seq, seq->sampler->Sample(logits));
         }
+    }
+
+    bool Live(Sequence* seq) const {
+        return (seq->state == RequestState::Prefilling || seq->state == RequestState::Decoding) &&
+               std::find(running.begin(), running.end(), seq) != running.end();
+    }
+
+    // Runs every prepared sequence in one packed forward pass.
+    void RunBatch(std::vector<Work>& work) {
+        // Reserving blocks for a later sequence can preempt an earlier one.
+        work.erase(std::remove_if(work.begin(), work.end(),
+                                  [&](const Work& w) { return !Live(w.seq); }),
+                   work.end());
+        if (work.empty()) return;
+        if (work.size() == 1 || serial_next_) {
+            serial_next_ = false;
+            for (Work& w : work) {
+                if (!Live(w.seq)) continue;
+                auto logits = RunForward(w.seq, w.slice, w.need);
+                if (logits) Complete(w, *logits);
+            }
+            return;
+        }
+        std::vector<SequenceInput> inputs;
+        for (const Work& w : work)
+            inputs.push_back({&w.slice, &sessions[w.seq->session].session->cache()});
+        std::vector<mx::array> logits;
+        try {
+            logits = model.ForwardBatch(inputs);
+            mx::eval(logits);
+        } catch (const std::exception& e) {
+            // Some caches may be partly appended: drop them, requeue the
+            // sequences, and run the next step one sequence at a time so a
+            // persistent failure surfaces through RunForward's handling.
+            std::fprintf(stderr, "[engine] batched forward failed: %s\n", e.what());
+            for (const Work& w : work) {
+                auto it = std::find(running.begin(), running.end(), w.seq);
+                if (it != running.end()) running.erase(it);
+                Preempt(w.seq);
+            }
+            serial_next_ = true;
+            return;
+        }
+        for (size_t i = 0; i < work.size(); ++i) Complete(work[i], logits[i]);
     }
 
     void EvictWhenStarved() {
@@ -302,8 +387,16 @@ struct Engine::Impl {
             running.push_back(seq);
         }
 
-        for (size_t i = 0; i < plan.batch.size(); i++)
-            Execute(plan.batch[i], i < plan.chunks.size() ? plan.chunks[i] : 0);
+        std::vector<Work> work;
+        size_t reserved = 0;
+        for (size_t i = 0; i < plan.batch.size(); i++) {
+            auto w = Prepare(plan.batch[i], i < plan.chunks.size() ? plan.chunks[i] : 0,
+                             reserved);
+            if (!w) continue;
+            reserved += w->need;
+            work.push_back(std::move(*w));
+        }
+        RunBatch(work);
 
         for (Sequence* seq : running) sessions[seq->session].session->Touch(step_clock);
 
@@ -322,6 +415,19 @@ struct Engine::Impl {
             seq->state = RequestState::Idle;
             sequences[rid] = std::move(seq);
             return rid;
+        }
+        if (!session) {
+            // Stateless clients (the HTTP API) resend the whole conversation:
+            // continue the idle session whose KV covers the longest prefix.
+            size_t best = 0;
+            for (auto& [id, rec] : sessions) {
+                if (rec.active > 0) continue;
+                const size_t n = ReusablePrefix(rec, prompt).tokens;
+                if (n > best) {
+                    best = n;
+                    session = id;
+                }
+            }
         }
         SequenceId sid;
         bool known = session && sessions.count(*session) > 0;
@@ -349,7 +455,7 @@ struct Engine::Impl {
         seq->last_used = step_clock;
         sequences[rid] = std::move(seq);
 
-        size_t projected = rec.cached_tokens.size() + prompt.size();
+        size_t projected = prompt.size();
         if (capacity_blocks != SIZE_MAX && BlocksFor(projected) + 1 > capacity_blocks) {
             TokenEvent ev;
             ev.kind = TokenEvent::Kind::Error;
@@ -362,6 +468,7 @@ struct Engine::Impl {
         if (rec.active > 0) {
             blocked[sid].push_back(raw);
         } else {
+            ResolvePrompt(raw);
             waiting.push_back(raw);
             rec.active = 1;
         }

@@ -22,6 +22,7 @@ struct Sequence {
     std::vector<TokenId> prompt;
     std::vector<TokenId> output;
     size_t prefill_pos = 0;
+    size_t reused_tokens = 0;  // leading prompt tokens served from the session's KV
     size_t generated = 0;
     int block_tokens = 64;
     int ring_blocks = 0;

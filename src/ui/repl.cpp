@@ -18,12 +18,6 @@ bool IsMarker(const std::string& s) {
            s.compare(s.size() - 2, 2, "|>") == 0;
 }
 
-size_t CommonPrefix(const std::vector<TokenId>& a, const std::vector<TokenId>& b) {
-    size_t n = std::min(a.size(), b.size());
-    size_t i = 0;
-    while (i < n && a[i] == b[i]) ++i;
-    return i;
-}
 
 bool Contains(const std::vector<SequenceId>& ids, SequenceId id) {
     return std::find(ids.begin(), ids.end(), id) != ids.end();
@@ -63,30 +57,15 @@ void Repl::Run() {
 
 void Repl::HandleTurn(const std::string& line) {
     std::vector<SequenceId> before = engine_.IdleSessions();
-    if (session_id_ && !Contains(before, *session_id_)) {
-        session_id_.reset();
-        session_tokens_.clear();
-    }
+    if (session_id_ && !Contains(before, *session_id_)) session_id_.reset();
 
     history_.push_back({"user", line});
     std::vector<TokenId> full = tokenizer_.Encode(chat_->Render(history_));
 
-    std::vector<TokenId> delta;
-    if (session_id_ && !session_tokens_.empty()) {
-        size_t n = CommonPrefix(full, session_tokens_);
-        delta.assign(full.begin() + n, full.end());
-    } else {
-        delta = full;
-    }
-    if (delta.empty()) delta = full;
-
+    // The engine reuses whatever prefix of the conversation the session
+    // already holds in KV and prefills only the rest.
     SamplingParams params;
-    RequestId request = engine_.Submit(delta, params, session_id_);
-    if (session_id_) {
-        session_tokens_.insert(session_tokens_.end(), delta.begin(), delta.end());
-    } else {
-        session_tokens_ = delta;
-    }
+    RequestId request = engine_.Submit(full, params, session_id_);
 
     decoder_.Reset();
     std::string turn_text;
@@ -130,7 +109,6 @@ void Repl::HandleTurn(const std::string& line) {
                 break;
             }
             ++generated;
-            session_tokens_.push_back(event->token);
             std::string piece =
                 event->text.empty() ? tokenizer_.Decode({event->token}) : event->text;
             if (IsMarker(piece)) continue;
@@ -146,7 +124,6 @@ void Repl::HandleTurn(const std::string& line) {
 
 void Repl::ResetSession() {
     session_id_.reset();
-    session_tokens_.clear();
     history_.clear();
     decoder_.Reset();
 }
