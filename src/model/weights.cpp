@@ -482,43 +482,71 @@ bool LoadResident(SafetensorsArchive& archive,
     return ok;
   };
 
-  // Metal IO loadBuffer (like macOS pread) rejects single reads > INT_MAX
-  // (at or above 2 GiB), so each shard's span is issued as 1 GiB chunks.
-  constexpr uint64_t kChunk = 1ull << 30;
-  const uint64_t max_buf_len = device->maxBufferLength();
-  std::map<size_t, uint64_t> span_begin;
-  for (const auto& [file, file_names] : by_file) {
-    error = nullptr;
-    auto handle = NS::TransferPtr(device->newIOHandle(
-        NS::URL::fileURLWithPath(NS::String::string(
-            archive.FilePath(file).c_str(), NS::UTF8StringEncoding)),
-        &error));
-    if (handle.get() == nullptr) return fail();
-    uint64_t base = archive.DataBegin(file);
-    uint64_t min_off = UINT64_MAX;
-    uint64_t max_end = 0;
+  // Each shard's wanted tensors are grouped into contiguous runs, one read
+  // and one buffer per run. A gap of skipped tensors (the vision tower sits
+  // interleaved in the last shard) larger than kMaxGap starts a new run, so
+  // unwanted bytes are neither read nor kept resident; smaller gaps are read
+  // through to keep the command count low.
+  constexpr uint64_t kMaxGap = 16ull << 20;
+  struct Run {
+    size_t file;
+    uint64_t begin;
+    uint64_t end;
+    std::vector<std::string> names;
+    ShardPtr buffer;
+  };
+  std::vector<Run> runs;
+  for (auto& [file, file_names] : by_file) {
+    std::sort(file_names.begin(), file_names.end(),
+              [&](const std::string& a, const std::string& b) {
+                return archive.Find(a)->data_offsets.first <
+                       archive.Find(b)->data_offsets.first;
+              });
     for (const auto& name : file_names) {
       const TensorMeta* meta = archive.Find(name);
-      min_off = std::min<uint64_t>(min_off, meta->data_offsets.first);
-      max_end = std::max<uint64_t>(max_end, meta->data_offsets.second);
+      const uint64_t lo = meta->data_offsets.first;
+      const uint64_t hi = meta->data_offsets.second;
+      if (runs.empty() || runs.back().file != file || lo > runs.back().end + kMaxGap) {
+        runs.push_back({file, lo, hi, {}, nullptr});
+      }
+      runs.back().end = std::max(runs.back().end, hi);
+      runs.back().names.push_back(name);
     }
-    uint64_t span = max_end > min_off ? max_end - min_off : 0;
+  }
+
+  // Metal IO loadBuffer (like macOS pread) rejects single reads > INT_MAX
+  // (at or above 2 GiB), so each run is issued as 1 GiB chunks.
+  constexpr uint64_t kChunk = 1ull << 30;
+  const uint64_t max_buf_len = device->maxBufferLength();
+  std::map<size_t, NS::SharedPtr<MTL::IOFileHandle>> handles;
+  for (Run& run : runs) {
+    auto hit = handles.find(run.file);
+    if (hit == handles.end()) {
+      error = nullptr;
+      auto handle = NS::TransferPtr(device->newIOHandle(
+          NS::URL::fileURLWithPath(NS::String::string(
+              archive.FilePath(run.file).c_str(), NS::UTF8StringEncoding)),
+          &error));
+      if (handle.get() == nullptr) return fail();
+      hit = handles.emplace(run.file, handle).first;
+    }
+    const uint64_t base = archive.DataBegin(run.file);
+    const uint64_t span = run.end - run.begin;
     if (span > max_buf_len) return fail();
-    auto shard = std::make_shared<ShardBuffer>(mx::allocator::Buffer(nullptr));
+    run.buffer = std::make_shared<ShardBuffer>(mx::allocator::Buffer(nullptr));
+    shards[shards.size()] = run.buffer;  // kept for fail() cleanup
     try {
-      if (span > 0) shard->buffer = mx::allocator::allocator().malloc(span);
+      if (span > 0) run.buffer->buffer = mx::allocator::allocator().malloc(span);
     } catch (...) {
       return fail();
     }
-    if (span > 0 && shard->buffer.ptr() == nullptr) return fail();
-    shards[file] = shard;
-    span_begin[file] = base + min_off;
+    if (span > 0 && run.buffer->buffer.ptr() == nullptr) return fail();
     for (uint64_t off = 0; off < span; off += kChunk) {
       uint64_t size = std::min(kChunk, span - off);
       auto chunk = NS::RetainPtr(queue->commandBuffer());
       if (chunk.get() == nullptr) return fail();
-      chunk->loadBuffer(static_cast<MTL::Buffer*>(shard->buffer.ptr()), off,
-                        size, handle.get(), base + min_off + off);
+      chunk->loadBuffer(static_cast<MTL::Buffer*>(run.buffer->buffer.ptr()), off,
+                        size, hit->second.get(), base + run.begin + off);
       chunk->commit();
       in_flight.push_back(chunk);
       if (!drain(false)) return fail();
@@ -526,15 +554,12 @@ bool LoadResident(SafetensorsArchive& archive,
   }
   if (!drain(true)) return fail();
 
-  for (const auto& [file, file_names] : by_file) {
-    const ShardPtr& shard = shards.at(file);
-    for (const auto& name : file_names) {
+  for (const Run& run : runs) {
+    for (const auto& name : run.names) {
       const TensorMeta* meta = archive.Find(name);
       mx::Shape shape(meta->shape.begin(), meta->shape.end());
-      size_t byte_offset = static_cast<size_t>(
-          archive.DataBegin(file) + meta->data_offsets.first -
-          span_begin.at(file));
-      out.emplace(name, MakeShardArray(shard, byte_offset, std::move(shape),
+      size_t byte_offset = static_cast<size_t>(meta->data_offsets.first - run.begin);
+      out.emplace(name, MakeShardArray(run.buffer, byte_offset, std::move(shape),
                                        DtypeFromSafetensors(name, meta->dtype)));
     }
   }
@@ -551,7 +576,10 @@ Weights Weights::Load(const std::string& model_dir) {
   }
   w.archive_ = archive;
   const ModelConfig cfg = ModelConfig::Load(model_dir + "/config.json");
-  const auto names = archive->Names();
+  // The engine is text-only: the vision tower (0.59 GiB) is never loaded.
+  std::vector<std::string> names;
+  for (const auto& n : archive->Names())
+    if (!StartsWith(n, "vision_tower.")) names.push_back(n);
   std::map<std::string, mx::array> resident;
   LoadResident(*archive, names, resident);
   const std::map<std::string, mx::array>* preloaded =
