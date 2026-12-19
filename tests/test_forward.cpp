@@ -209,9 +209,9 @@ std::string GoldenRoot() {
 
 std::string GoldenModelRoot() {
   return FindDir("config.json",
-                 {"models/Inkling-2-Mini-MLX-Affine",
-                  "./models/Inkling-2-Mini-MLX-Affine",
-                  "../models/Inkling-2-Mini-MLX-Affine"});
+                 {"models/Inkling-2-Mini-MLX-4bit",
+                  "./models/Inkling-2-Mini-MLX-4bit",
+                  "../models/Inkling-2-Mini-MLX-4bit"});
 }
 
 std::vector<float> ReadF32File(const std::string& path) {
@@ -1204,8 +1204,11 @@ TEST_CASE("golden fixtures match the real model") {
   // deviates from them by up to 8% relative at these visits, and bf16
   // resolution at the hidden-state scale (~300) is ~2.3, so compare with a
   // relative tolerance. Our reference implementation stays under 5%.
-  // Visit 0 is the embedding output, identical across decode paths; ours
-  // matches it bit-exactly, so it gets a tight absolute bound.
+  // Visit 0 is the embedding output. With the 4-bit checkpoint the embedding
+  // itself is affine-quantized: the oracle dequantizes it through native
+  // mx.dequantize (float32), ours materializes bf16, so the paths differ by
+  // bf16 resolution (~0.3% relative observed). 0.5 absolute is ~4x that
+  // while a real bug (mis-grouped dequant) lands orders of magnitude higher.
   const std::vector<int> visits{0, 6, 7, 18, 30, 42, 47};
   for (int visit : visits) {
     auto want = ReadF32File(golden + "/golden_visit_input_" +
@@ -1223,7 +1226,7 @@ TEST_CASE("golden fixtures match the real model") {
     INFO("visit " << visit << " input max-abs diff " << diff << " rel "
                   << diff / scale);
     if (visit == 0) {
-      CHECK(diff <= 2e-2);
+      CHECK(diff <= 0.5);
     } else {
       CHECK(diff <= 0.10 * scale);
     }

@@ -32,7 +32,7 @@ std::vector<TokenId> ReadIds(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_dir = argc > 1 ? argv[1] : "models/Inkling-2-Mini-MLX-Affine";
+    std::string model_dir = argc > 1 ? argv[1] : "models/Inkling-2-Mini-MLX-4bit";
     int decode_steps = argc > 2 ? std::atoi(argv[2]) : 20;
 
     auto config = ModelConfig::Load(model_dir + "/config.json");

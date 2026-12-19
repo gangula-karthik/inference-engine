@@ -115,6 +115,13 @@ mx::array SparseMoE::Forward(const mx::array& x) const {
                     ? DequantizeAffine(packed_e, scales_e, biases_e,
                                        q.group_size, q.bits)
                     : DequantizeMX(packed_e, scales_e, q.group_size, q.bits);
+                if (weights_.Has(path + ".weight_scale_2")) {
+                    const mx::array& gs = weights_.Get(path + ".weight_scale_2");
+                    mx::array gs_e = gs.ndim() > 0 ? mx::take(gs, e, 0) : gs;
+                    out = mx::astype(
+                        mx::multiply(mx::astype(out, mx::float32), gs_e),
+                        x.dtype());
+                }
                 return mx::astype(out, x.dtype());
             };
             w = {dequant(gate_packed, sw + "gate_proj", q13),

@@ -433,8 +433,11 @@ const mx::array& Weights::Get(const std::string& name) const {
       auto dequant = DequantizeMX(it->second, sit->second, q.group_size, q.bits);
       auto gs = tensors_.find(quant_key + ".weight_scale_2");
       if (gs != tensors_.end()) {
+        mx::Shape gs_shape = gs->second.shape();
+        while (gs_shape.size() < dequant.ndim()) gs_shape.push_back(1);
         dequant = mx::astype(
-            mx::multiply(mx::astype(dequant, mx::float32), gs->second),
+            mx::multiply(mx::astype(dequant, mx::float32),
+                         mx::reshape(gs->second, gs_shape)),
             mx::bfloat16);
       }
       return dequant;

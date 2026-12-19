@@ -20,7 +20,7 @@ constexpr size_t kMemoryBudget = 12ull << 30;
 
 struct Args {
     std::string mode = "chat";
-    std::string model_dir = "models/Inkling-2-Mini-MLX-Affine";
+    std::string model_dir = "models/Inkling-2-Mini-MLX-4bit";
     int port = 8000;
     std::string model_name = "inkling-2-mini";
 };

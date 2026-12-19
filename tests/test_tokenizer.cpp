@@ -124,7 +124,7 @@ std::string SyntheticTokenizerPath() {
 
 std::string RealTokenizerPath() {
     if (const char* env = std::getenv("INKLING_TOKENIZER")) return env;
-    const char* rel = "models/Inkling-2-Mini-MLX-Affine/tokenizer.json";
+    const char* rel = "models/Inkling-2-Mini-MLX-4bit/tokenizer.json";
     if (FILE* f = std::fopen(rel, "rb")) {
         std::fclose(f);
         return rel;
