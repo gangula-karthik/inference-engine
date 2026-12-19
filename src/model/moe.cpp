@@ -1,15 +1,43 @@
 #include "model/moe.h"
 
-#include <cmath>
-#include <cstdint>
 #include <vector>
 
-#include "model/dequant.h"
+namespace {
+
+// nvfp4 global scales: gather_qmm takes the per-expert absmax factor, which is
+// weight_scale_2 * (448 * 6) (fp8 e4m3 max times fp4 e2m1 max), as the
+// reference's ScaledQuantizedSwitchLinear passes it.
+constexpr float kNvfp4AbsmaxFactor = 2688.0f;
+
+// Routes are sorted by expert once there are at least this many (b * L * k),
+// matching mlx-vlm's SwitchGLU; below it the unsorted kernel is used. The two
+// paths round differently, so the threshold is part of reference parity.
+constexpr int kSortThreshold = 64;
+
+mx::array SoftcappedSwiGLU(const mx::array& up, const mx::array& gate,
+                           float gate_cap, float up_cap) {
+    // tanh(g/gc)*gc * sigmoid(g) * tanh(u/uc)*uc in fp32, fused by compile.
+    static auto act = mx::compile([](const std::vector<mx::array>& in) {
+        mx::array g = mx::astype(in[1], mx::float32);
+        mx::array u = mx::astype(in[0], mx::float32);
+        const mx::array& gc = in[2];
+        const mx::array& uc = in[3];
+        mx::array out = mx::multiply(
+            mx::multiply(mx::multiply(mx::tanh(mx::divide(g, gc)), gc), mx::sigmoid(g)),
+            mx::multiply(mx::tanh(mx::divide(u, uc)), uc));
+        return std::vector<mx::array>{mx::astype(out, in[1].dtype())};
+    });
+    return act({up, gate, mx::array(gate_cap, mx::float32),
+                mx::array(up_cap, mx::float32)})[0];
+}
+
+}  // namespace
 
 SparseMoE::SparseMoE(const ModelConfig& config, const Weights& weights,
                      int layer_idx)
     : weights_(weights),
       prefix_("language_model.model.layers." + std::to_string(layer_idx) + "."),
+      switch_(prefix_ + "mlp.switch_mlp."),
       n_experts_(config.n_routed_experts),
       top_k_(config.num_experts_per_tok),
       hidden_(config.hidden_size),
@@ -17,153 +45,110 @@ SparseMoE::SparseMoE(const ModelConfig& config, const Weights& weights,
       gate_cap_(config.mlp_gate_softcap),
       up_cap_(config.mlp_up_softcap) {}
 
+static bool GatherQmmSupports(const QuantInfo& q) {
+    if (q.mode == "affine")
+        return (q.group_size == 32 || q.group_size == 64 || q.group_size == 128) &&
+               (q.bits >= 2 && q.bits <= 8 && q.bits != 7);
+    if (q.mode == "nvfp4") return q.group_size == 16 && q.bits == 4;
+    if (q.mode == "mxfp4") return q.group_size == 32 && q.bits == 4;
+    if (q.mode == "mxfp8") return q.group_size == 32 && q.bits == 8;
+    return false;
+}
+
+mx::array SparseMoE::Project(const std::string& name, const mx::array& x,
+                             const mx::array& indices, bool sorted) const {
+    const std::string path = switch_ + name;
+    const mx::array& w = weights_.Raw(path + ".weight");
+    const QuantInfo& q = weights_.Quant(path);
+    const bool packed_w = w.dtype() == mx::uint32 || w.dtype() == mx::uint8;
+    if (!q.quantized() || !packed_w || !GatherQmmSupports(q)) {
+        // bf16 experts, or a packing the fused kernel lacks: Get() dequantizes
+        // (and caches) the whole expert stack once.
+        const mx::array& dense = weights_.Get(path + ".weight");
+        return mx::gather_mm(x, mx::swapaxes(dense, -1, -2), std::nullopt,
+                             indices, sorted);
+    }
+    mx::array packed = w.dtype() == mx::uint32 ? w : mx::view(w, mx::uint32);
+    const mx::array& scales = weights_.Get(path + ".scales");
+    std::optional<mx::array> biases;
+    if (q.mode == "affine" && weights_.Has(path + ".biases"))
+        biases = weights_.Get(path + ".biases");
+    std::optional<mx::array> expert_scale;
+    if (q.mode == "nvfp4" && weights_.Has(path + ".weight_scale_2")) {
+        expert_scale = mx::broadcast_to(
+            mx::reshape(mx::astype(weights_.Get(path + ".weight_scale_2"),
+                                   mx::float32),
+                        {-1}),
+            {n_experts_});
+    }
+    if (expert_scale && mx::default_device() == mx::Device::cpu) {
+        // gather_qmm's global_scale is GPU-only: scale each route's output by
+        // its expert's factor instead (rounds once more, in fp32).
+        mx::array out = mx::gather_qmm(x, packed, scales, biases, std::nullopt,
+                                       indices, true, q.group_size, q.bits,
+                                       q.mode, std::nullopt, sorted);
+        mx::array per_route = mx::take(*expert_scale, indices, 0);
+        mx::Shape shape = per_route.shape();
+        shape.push_back(1);
+        shape.push_back(1);
+        return mx::astype(
+            mx::multiply(mx::astype(out, mx::float32), mx::reshape(per_route, shape)),
+            out.dtype());
+    }
+    std::optional<mx::array> global_scale;
+    if (expert_scale)
+        global_scale = mx::multiply(*expert_scale,
+                                    mx::array(kNvfp4AbsmaxFactor, mx::float32));
+    return mx::gather_qmm(x, packed, scales, biases, std::nullopt, indices,
+                          /*transpose=*/true, q.group_size, q.bits, q.mode,
+                          global_scale, sorted);
+}
+
 mx::array SparseMoE::Forward(const mx::array& x) const {
     const int b = x.shape(0);
     const int length = x.shape(1);
     const int rows = b * length;
-    mx::array flat_x = mx::reshape(x, {rows, hidden_});
-    const std::string sw = prefix_ + "mlp.switch_mlp.";
 
-    // Router: sigmoid(x.f32 @ gate_weight.f32.T), fp32 throughout.
-    mx::array gate_w = weights_.Get(prefix_ + "mlp.gate_weight");        // (E, H)
-    mx::array gate_bias = weights_.Get(prefix_ + "mlp.e_score_correction_bias");
-    gate_w.eval();
-    gate_bias.eval();
+    // Router: sigmoid(x.f32 @ gate.f32.T), top-k by score + correction bias,
+    // weights renormalized over the chosen k and scaled. All on the GPU.
+    if (!gate_f32_)
+        gate_f32_ = mx::astype(weights_.Get(prefix_ + "mlp.gate_weight"), mx::float32);
+    const mx::array& bias = weights_.Get(prefix_ + "mlp.e_score_correction_bias");
     mx::array scores = mx::sigmoid(mx::matmul(
-        mx::astype(flat_x, mx::float32),
-        mx::transpose(mx::astype(gate_w, mx::float32), {1, 0})));        // (N, E)
-    // argpartition returns the full (N, E) ranking; slice() below yields a
-    // 2-D strided view whose raw data() cannot be read flat, so the CPU
-    // grouping reads the contiguous full output with an explicit stride.
-    mx::array ranked = mx::argpartition(
-        mx::negative(mx::add(scores, gate_bias)), top_k_ - 1, -1);         // (N, E)
-    mx::array indices = mx::slice(ranked, {0, 0}, {rows, top_k_});         // (N, k)
-    mx::array route_w = mx::take_along_axis(scores, indices, -1);        // (N, k)
+        mx::astype(x, mx::float32), mx::transpose(*gate_f32_, {1, 0})));  // (b, L, E)
+    mx::array indices = mx::slice(
+        mx::argpartition(mx::negative(mx::add(scores, bias)), top_k_ - 1, -1),
+        {0, 0, 0}, {b, length, top_k_});                                   // (b, L, k)
+    mx::array route_w = mx::take_along_axis(scores, indices, -1);
     route_w = mx::multiply(
-        mx::divide(route_w,
-                   mx::add(mx::sum(route_w, std::vector<int>{-1}, true),
-                           mx::array(1e-20f, mx::float32))),
+        mx::divide(route_w, mx::add(mx::sum(route_w, std::vector<int>{-1}, true),
+                                    mx::array(1e-20f, mx::float32))),
         mx::array(static_cast<float>(route_scale_), mx::float32));
 
-    // Group the (row, slot) routes by expert on the CPU.
-    ranked.eval();
-    const int slots = rows * top_k_;
-    const uint32_t* ranked_data = ranked.data<uint32_t>();
-    std::vector<std::vector<int32_t>> expert_slots(n_experts_);
-    for (int r = 0; r < rows; ++r) {
-        for (int k = 0; k < top_k_; ++k) {
-            expert_slots[ranked_data[r * n_experts_ + k]].push_back(
-                r * top_k_ + k);
-        }
+    // SwitchGLU over (row, route) pairs.
+    mx::array xe = mx::expand_dims(x, {-2, -3});                           // (b, L, 1, 1, H)
+    mx::array idx = mx::astype(indices, mx::uint32);
+    const bool sorted = rows * top_k_ >= kSortThreshold;
+    std::optional<mx::array> inv_order;
+    if (sorted) {
+        mx::array flat = mx::reshape(idx, {-1});
+        mx::array order = mx::argsort(flat);
+        inv_order = mx::argsort(order);
+        xe = mx::take(mx::reshape(xe, {rows, 1, hidden_}),
+                      mx::floor_divide(order, mx::array(top_k_, mx::uint32)), 0);
+        idx = mx::take(flat, order, 0);                                    // (rows*k)
     }
-    std::vector<int32_t> all_pos;
-    std::vector<int32_t> all_rows;
-    all_pos.reserve(slots);
-    all_rows.reserve(slots);
-    for (int e = 0; e < n_experts_; ++e) {
-        for (int32_t s : expert_slots[e]) {
-            all_pos.push_back(s);
-            all_rows.push_back(s / top_k_);
-        }
-    }
-    const bool any_route = !all_pos.empty();
-    mx::array pos_arr = mx::array(all_pos.data(),
-                                  {static_cast<int>(all_pos.size())},
-                                  mx::int32);
-    mx::array row_arr = mx::array(all_rows.data(),
-                                  {static_cast<int>(all_rows.size())},
-                                  mx::int32);
-    mx::array flat_w = mx::reshape(route_w, {slots});
+    mx::array up = Project("up_proj", xe, idx, sorted);
+    mx::array gate = Project("gate_proj", xe, idx, sorted);
+    mx::array act = SoftcappedSwiGLU(up, gate, static_cast<float>(gate_cap_),
+                                     static_cast<float>(up_cap_));
+    mx::array out = Project("down_proj", act, idx, sorted);
+    if (sorted) out = mx::take(out, *inv_order, 0);                        // (rows*k, 1, H)
+    out = mx::reshape(out, {b, length, top_k_, hidden_});
 
-    if (!any_route) {
-        return mx::zeros_like(x);
-    }
-
-    // Per-expert weights: unquantized (bf16) tensors are sliced directly;
-    // packed ones are dequantized one expert at a time.
-    const mx::array& gate_packed = weights_.Raw(sw + "gate_proj.weight");
-    const mx::array& up_packed = weights_.Raw(sw + "up_proj.weight");
-    const mx::array& down_packed = weights_.Raw(sw + "down_proj.weight");
-    const bool packed_quant =
-        gate_packed.dtype() == mx::uint32 || gate_packed.dtype() == mx::uint8;
-    const QuantInfo& q13 = weights_.Quant(sw + "gate_proj");
-    const QuantInfo& q2 = weights_.Quant(sw + "down_proj");
-
-    mx::array out = mx::zeros({rows, hidden_}, mx::float32);
-    int cursor = 0;
-    for (int e = 0; e < n_experts_; ++e) {
-        const int n = static_cast<int>(expert_slots[e].size());
-        if (n == 0) continue;
-        mx::array xe = mx::take(flat_x, mx::slice(
-            row_arr, {cursor}, {cursor + n}), 0);                        // (n, H)
-
-        std::vector<mx::array> w;
-        if (!packed_quant) {
-            w = {mx::take(gate_packed, e, 0), mx::take(up_packed, e, 0),
-                 mx::take(down_packed, e, 0)};
-        } else {
-            auto dequant = [&](const mx::array& packed, const std::string& path,
-                               const QuantInfo& q) {
-                mx::array packed_e = mx::take(packed, e, 0);
-                const mx::array& scales = weights_.Get(path + ".scales");
-                mx::array scales_e = mx::take(scales, e, 0);
-                mx::array biases_e =
-                    weights_.Has(path + ".biases")
-                        ? mx::take(weights_.Get(path + ".biases"), e, 0)
-                        : mx::zeros(scales_e.shape(), scales_e.dtype());
-                mx::array out = (q.mode == "affine")
-                    ? DequantizeAffine(packed_e, scales_e, biases_e,
-                                       q.group_size, q.bits)
-                    : DequantizeMX(packed_e, scales_e, q.group_size, q.bits);
-                if (weights_.Has(path + ".weight_scale_2")) {
-                    const mx::array& gs = weights_.Get(path + ".weight_scale_2");
-                    mx::array gs_e = gs.ndim() > 0 ? mx::take(gs, e, 0) : gs;
-                    out = mx::astype(
-                        mx::multiply(mx::astype(out, mx::float32), gs_e),
-                        x.dtype());
-                }
-                return mx::astype(out, x.dtype());
-            };
-            w = {dequant(gate_packed, sw + "gate_proj", q13),
-                 dequant(up_packed, sw + "up_proj", q13),
-                 dequant(down_packed, sw + "down_proj", q2)};
-        }
-        mx::array wg = w[0], wu = w[1], wd = w[2];
-
-        mx::array g = mx::matmul(xe, mx::transpose(wg, {1, 0}));         // (n, I)
-        mx::array u = mx::matmul(xe, mx::transpose(wu, {1, 0}));         // (n, I)
-        // SoftcappedSwiGLU: tanh(gate/cap)*cap*sigmoid(gate)*tanh(up/cap)*cap
-        mx::array gf = mx::astype(g, mx::float32);
-        mx::array uf = mx::astype(u, mx::float32);
-        mx::array act = mx::astype(
-            mx::multiply(
-                mx::multiply(
-                    mx::multiply(
-                        mx::tanh(mx::divide(
-                            gf, mx::array(static_cast<float>(gate_cap_),
-                                          mx::float32))),
-                        mx::array(static_cast<float>(gate_cap_),
-                                  mx::float32)),
-                    mx::sigmoid(gf)),
-                mx::multiply(
-                    mx::tanh(mx::divide(
-                        uf, mx::array(static_cast<float>(up_cap_),
-                                      mx::float32))),
-                    mx::array(static_cast<float>(up_cap_), mx::float32))),
-            g.dtype());
-        mx::array y = mx::matmul(act, mx::transpose(wd, {1, 0}));        // (n, H)
-
-        // Weighted scatter-add of this expert's rows (fp32 accumulation).
-        mx::array w_e = mx::take(flat_w, mx::slice(
-            pos_arr, {cursor}, {cursor + n}), 0);                        // (n,)
-        mx::array r_e = mx::slice(row_arr, {cursor}, {cursor + n});
-        mx::array idx2 = mx::broadcast_to(mx::reshape(r_e, {n, 1}),
-                                          {n, hidden_});
-        mx::array updates = mx::multiply(mx::astype(y, mx::float32),
-                                         mx::reshape(w_e, {n, 1}));
-        out = mx::scatter_add_axis(out, idx2, updates, 0);
-        cursor += n;
-    }
-
-    return mx::reshape(mx::astype(out, x.dtype()), {b, length, hidden_});
+    // Combine routes in fp32, as the reference does.
+    mx::array combined = mx::sum(
+        mx::multiply(mx::astype(out, mx::float32), mx::expand_dims(route_w, -1)),
+        std::vector<int>{-2});
+    return mx::astype(combined, out.dtype());
 }
