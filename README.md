@@ -123,7 +123,7 @@ Steps 4–6 repeat until the model emits the end-of-sequence (EOS) token or the 
 | Requirement | Target | Derivation |
 |---|---|---|
 | Memory | ≤ 36 GiB, no swap | Metal's recommended GPU working set on this machine is 37.4 GiB (`recommendedMaxWorkingSetSize`), and 36 GiB leaves slack for macOS. Budget: 15.5 GiB of packed text weights + 12 GiB of KV pool + 8.5 GiB for activations and the allocator cache. |
-| KV capacity | 9 users at 32K context | A 32K-token user holds 1.31 GiB of KV ([KV cache](#kv-cache-shaped-for-apple-silicon)), and 12 GiB ÷ 1.31 GiB = 9. |
+| KV capacity | 9 users at 32K context | A 32K-token user holds 1.31 GiB of KV ([KV cache](#kv-cache-optimised-for-apple-silicon)), and 12 GiB ÷ 1.31 GiB = 9. |
 | Batch size | 8 sequences per step | One user below the 9 that fit, which leaves KV headroom for slab growth and preemption churn. |
 | Decode speed | ≥ 25 tok/s per user at 8 users | An 8-user step reads about 13 GB: the shared weights of 48 layer visits (0.9 GB), `lm_head` (0.26 GB), and the experts that 8 tokens touch in each visit, `1 − (1 − 8/128)⁸ ≈ 40%` of 0.57–1.05 GB per layer (11.9 GB). At 546 GB/s that caps decode at 42 steps/s; 25 tok/s is 60% of this roofline. |
 | Tail latency | p99 ITL ≤ 250 ms while another user prefills | A step that carries a 128-token chunk delays every decode in it: 128 × 1.6 ms (9.6 GFLOP per token at ~6 TFLOPS) + 24 ms for the 8 decode rows at the bandwidth roofline (13 GB ÷ 546 GB/s) ≈ 229 ms. |
@@ -167,62 +167,94 @@ From the running queue, the waiting queue and the free block count, it returns t
 
 ## Design
 
-### KV cache shaped for Apple Silicon
+### KV Cache Optimised for Apple Silicon
 
-Four facts shape the cache:
+The KV cache design is based on four hardware and model characteristics:
 
-- **Unified memory.** The CPU and GPU share one 48 GiB pool, so there are no host-device copies to avoid. The costs left are copies inside GPU memory (concatenations, transposes, regrowth) and per-step synchronization.
-- **MLX's fused attention.** `scaled_dot_product_attention` reads keys and values as `[batch, kv_heads, positions, head_dim]`. MLX has no paged-attention kernel.
-- **The model.** Each token makes 48 layer visits. 40 of them use a 1,024-token sliding window; only 8 are global (layers 5, 11, 17 and 23, where 11 and 17 sit inside the loop and run three times). Looped layers share weights, not K/V, so every visit needs its own cache.
-- **Attention sinks.** Every query also attends to one all-zero key and value row with a learned logit.
+- **Unified memory:** The CPU and GPU share a 48 GiB memory pool, eliminating the need for host-to-device copies. The main costs are therefore GPU-memory operations (concatenation, transposes and buffer growth) and synchronisation between execution steps.
+- **MLX attention layout:** MLX's `scaled_dot_product_attention` expects keys and values in `[batch, kv_heads, positions, head_dim]` format. Since MLX does not support paged attention, the cache must provide contiguous, correctly ordered views.
+- **Model architecture:** Each token passes through 48 layer visits. Of these, 40 use a 1,024-token sliding window, while 8 use global attention. The global visits occur at layers 5, 11, 17 and 23, with layers 11 and 17 executing three times inside the loop. Although looped layers share weights, they require separate K/V caches for each visit.
+- **Attention sinks:** Every attention query also attends to an additional zero-valued key and value row, with a learned attention logit.
 
-The cache keeps two stores per user and charges both to one budget:
+#### Cache architecture
 
-```mermaid
-flowchart LR
-    A["Attention, one visit"]
-    subgraph S["Session KV cache, one per user"]
-        direction TB
-        R["40 sliding-window visits<br/>one ring per visit, K and V: [1, 8, 2049, 128] bf16<br/>320 MiB, fixed"]
-        G["8 global visits<br/>one shared slab, K and V: [8, 8, capacity + 1, 128]<br/>32 KiB per token, grows 64 tokens at a time"]
-    end
-    A -- "Append(visit, k, v)<br/>returns a head-major view:<br/>history + zero sink row" --> S
-    R -- "160 blocks, charged up front" --> P["BlockPool, a counter only<br/>6,144 blocks × 2 MiB = 12 GiB"]
-    G -- "1 block per 64 tokens of capacity" --> P
-```
+Each user session maintains two KV stores, both accounted for by a single memory budget:
 
-Six choices follow from those facts:
+![KV cache architecture diagram: an attention visit calls Append(visit, k, v), which returns the history plus a zero sink row. The per-session KV cache holds 40 sliding-window visits (a separate ring per visit, K and V of shape 1 x 8 x 2049 x 128 in bf16, 320 MiB fixed, reserving 160 blocks up front) and 8 global visits (one shared slab, K and V of shape 8 x 8 x (capacity + 1) x 128, growing in 64-token increments, 1 block per 64 tokens). Both are charged to one BlockPool of 6,144 blocks of 2 MiB, 12 GiB total.](kv-cache.png)
 
-| Choice | Why it fits the hardware | What it replaced |
+#### Key design decisions
+
+| Design choice | Why it works | Previous approach |
 |---|---|---|
-| Head-major buffers `[1, 8, rows, 128]` | This is the layout SDPA reads, so a visit's history is a strided slice with no transpose or copy | `[1, T, 8·128]` per visit, re-sliced and transposed on every attention call |
-| In-place writes with `slice_update` | MLX can update the buffer in place when the cache holds the only reference, so a token costs one row write | `concatenate` per token: O(N²) re-copies and 96 forced `eval()` syncs per token |
-| Double-buffered rings, not modulo rings | A 2,048-row buffer keeps the last 1,023 keys in order; when it fills, the newest rows move to the front, one copy per ~1,024 tokens | A modulo ring halves memory but scrambles row order, so attention would need a gather per visit and would sum softmax terms in a different order than the reference |
-| The sink row lives in the buffer | Each buffer keeps a zero row after the last written row, so the view attention receives already ends with the sink | A zero row concatenated to the K and V history in every visit |
-| One slab for all 8 global visits, grown in pool-block steps | One allocation; each 64-token growth step is exactly one 2 MiB block (64 tokens × 8 visits × 4 KiB), so the pool's count equals the bytes allocated | A slab that grew geometrically (up to 4× its contents) and was not charged to the pool, so admission undercounted KV by about 2× |
-| The pool only counts | Without a paged-attention kernel, scattered blocks would need a gather (a copy) every visit, the very cost the layout removes | Hashed copy-on-write "superblocks" that were written but never read back |
+| **Head-major buffers** `[1, 8, rows, 128]` | Matches MLX's attention layout, allowing history to be accessed directly without transposes or copies. | Stored as `[1, T, 8·128]`, requiring re-slicing and transposing on every attention call. |
+| **In-place writes using `slice_update`** | Updates existing buffers directly, reducing each token append to a single row write. | Used `concatenate` per token, causing O(N²) copying and 96 forced `eval()` synchronisations per token. |
+| **Double-buffered rings** | Maintains chronological key order. When full, the newest rows are moved to the front in one copy per ~1,024 tokens. | Modulo rings used less memory but scrambled row order, requiring attention-time gathers and changing softmax accumulation order. |
+| **Sink row stored in the buffer** | The attention view already includes the zero sink row, avoiding additional concatenation. | Added a zero row to K and V separately on every attention call. |
+| **One shared global slab** | All 8 global visits share one allocation. Growing by 64 tokens requires exactly one 2 MiB block, keeping memory accounting accurate. | Geometric growth could allocate up to 4× the required capacity and was not fully charged to the pool, undercounting KV usage by approximately 2×. |
+| **Counter-based block pool** | Tracks allocated memory without requiring physical paging or scattered block management. | Used hashed copy-on-write superblocks that were written but never read back. |
 
-A ring at work (window 1,024):
+#### How the sliding-window ring works
+
+For a window size of 1,024 tokens, each ring maintains 2,048 rows plus one sink row.
 
 ```text
-write in order          [ k0 k1 k2 ... k2047 | 0 ]       2,048 rows + 1 zero sink row
-full: move newest rows  [ k1025 ... k2047 | 0 0 ... 0 ]  one copy per ~1,024 tokens
-attention view          rows [end − n, end]: chronological history + the zero sink row
+Initial write:
+[k0, k1, k2, ... k2047 | 0]
+
+After compaction:
+[k1025, ... k2047 | 0, 0, ... 0]
+
+Attention view:
+Chronological history + zero sink row
 ```
 
-**Memory per user.** One token of one visit holds 4 KiB of K and V (2 × 8 heads × 128 dims × 2 bytes).
+When the buffer fills, the newest 1,023 keys are moved to the beginning. This preserves chronological ordering while avoiding a gather operation during attention.
 
-| Context | Rings (40 visits) | Global slab (8 visits) | Per user | Users in 12 GiB |
-|---|---|---|---|---|
+#### Memory usage
+
+Each token for one attention visit requires 4 KiB of K and V storage:
+
+`2 × 8 heads × 128 dimensions × 2 bytes = 4 KiB`
+
+| Context | Sliding-window rings | Global slab | Total per user | Users in 12 GiB |
+|---|---:|---:|---:|---:|
 | 1K | 320 MiB | 32 MiB | 352 MiB | 34 |
 | 4K | 320 MiB | 128 MiB | 448 MiB | 27 |
 | 32K | 320 MiB | 1 GiB | 1.31 GiB | 9 |
 
-A plain cache that keeps full K/V for all 48 visits needs 192 KiB per token: 6 GiB per user at 32K, or 2 users in the same pool.
+For comparison, a conventional cache storing the full K/V history for all 48 visits requires 192 KiB per token. At 32K context, this amounts to approximately 6 GiB per user, limiting the same 12 GiB pool to just 2 users.
 
-**Prompt-end checkpoints.** Chat clients resend the whole conversation with the model's last reply re-rendered (the API strips the thinking section), so the tokens after the previous prompt rarely match. At every prompt end the cache records a checkpoint: ring positions, the slab length and the short-convolution states, kept as array handles without copies. On the next turn the engine keeps the longest matching prefix. If the match breaks inside the old reply, the cache rolls back to the checkpoint: it zeroes the rows written since and restores the lengths. A ring compaction after the checkpoint would invalidate it (each ring counts its compactions), so the checkpoint first compacts any ring that is nearly full; at least 1,025 tokens can then follow before a turn falls back to a full prefill.
+#### Prompt-end checkpoints and cache reuse
 
-**Measured.** The restructure doubled single-user decode (0.96 → 2.00 tok/s) and made the step time flat: 0.49–0.52 s over 64 steps instead of 0.78–1.58 s and growing. Server ITL p99 at 4.5K context fell from 1.91 s to 1.27 s. Checkpoint rollback is bit-identical (max \|Δlogit\| 0.0), and the next turn of a 1.2K-token chat starts in 0.18 s instead of 2.36 s.
+Chat clients resend the entire conversation with each new request. However, the model's previous reply may be re-rendered, and the API strips the thinking section. As a result, tokens after the previous prompt often no longer match the cached sequence.
+
+To handle this, the engine records a checkpoint at every prompt boundary, storing:
+
+- Ring positions and compaction counters.
+- Global slab length.
+- Short-convolution states.
+
+These checkpoints retain array handles rather than copying the underlying data.
+
+When a new request arrives, the engine reuses the longest matching cached prefix. If the mismatch occurs within the previous reply, it restores the prompt-end checkpoint by clearing subsequently written rows and restoring the original lengths.
+
+Ring compaction can invalidate a checkpoint because it changes the position of cached tokens. To prevent this, rings that are close to full are compacted before a checkpoint is recorded. This guarantees that at least 1,025 additional tokens can be processed before a new turn requires a full prefill.
+
+#### Performance results
+
+The cache redesign produced significant improvements:
+
+| Metric | Before | After |
+|---|---:|---:|
+| Single-user decode speed | 0.96 tok/s | 2.00 tok/s |
+| Step time over 64 steps | 0.78–1.58 s | 0.49–0.52 s |
+| Server ITL p99 at 4.5K context | 1.91 s | 1.27 s |
+| Next-turn startup (1.2K-token chat) | 2.36 s | 0.18 s |
+
+Checkpoint rollback was also verified to be bit-identical, with a maximum logit difference of `0.0`.
+
+Overall, the redesign reduces unnecessary memory operations, keeps KV allocation predictable and improves cache reuse across conversation turns. It more than doubles single-user decoding speed while keeping step execution time stable.
+
 
 ### Design patterns and SOLID
 
