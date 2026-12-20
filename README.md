@@ -1,6 +1,6 @@
 # inference-engine
 
-A from-scratch LLM inference engine for Apple Silicon, written in C++17 on [MLX](https://github.com/ml-explore/mlx). It serves [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), a 24-layer looped mixture-of-experts model, to many users at once from one MacBook Pro (M4 Max, 48 GB). A CLI chat and an OpenAI-compatible HTTP server share one engine with continuous batching, a KV cache shaped for unified memory, multi-turn KV reuse, and built-in telemetry with a k6 load generator. Under k6 sweeps run from the Mac and from a remote sandbox, the server handled 12 concurrent users with no failed request.
+A from-scratch LLM inference engine for Apple Silicon, written in C++17 on [MLX](https://github.com/ml-explore/mlx). It serves [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), a 24-layer looped mixture-of-experts model, to many users at once from one MacBook Pro (M4 Max, 48 GB). A CLI chat and an OpenAI-compatible HTTP server share one engine with continuous batching, a KV cache built for unified memory, multi-turn KV reuse, and built-in telemetry with a k6 load generator. Under k6 sweeps run from the Mac and from a remote sandbox, the server handled 12 concurrent users with no failed request.
 
 | Metric | Before | After | Change |
 |---|---|---|---|
@@ -139,37 +139,15 @@ One engine core serves both front ends. `inkling chat` runs it in-process. `inkl
 
 ### Request lifecycle
 
-```mermaid
-stateDiagram-v2
-    direction TB
-    [*] --> Waiting : submit
-    Waiting --> Prefilling : admitted
-    Prefilling --> Decoding : prompt done
-    Decoding --> Idle : EOS or max_tokens
-    Prefilling --> Waiting : preempted
-    Decoding --> Waiting : preempted
-    Idle --> Waiting : next turn
-    Idle --> [*] : evicted (LRU)
-```
+![Request lifecycle state diagram: a submitted request enters Waiting; admission moves it to Prefilling; when the prompt finishes it moves to Decoding; EOS or max_tokens moves it to Idle. Preempted requests return from Prefilling or Decoding to Waiting. An Idle session returns to Waiting on the next turn, or is evicted (LRU) to end its life.](request-lifecycle.png)
 
-A request carries the whole conversation. On submit, the engine finds the idle session whose KV covers the longest prefix of it, rolls that session back to its last prompt end if the resent reply differs, and queues only the uncached tokens. Admission needs a free slot (fewer than 8 running), prefill budget and enough KV blocks. When a prompt finishes, the cache records a checkpoint and the first token is sampled. Preemption releases a sequence's KV and requeues it at the front. An idle session keeps its KV until LRU eviction needs the blocks.
+When request gets submitted the engine finds the idle session whose KV covers the longest prefix of it, rolls that session back to its last prompt end if the resent reply differs, and queues only the uncached tokens. Admission needs a free slot (fewer than 8 requests running), prefill budget and enough KV blocks. When a prompt finishes, the cache records a checkpoint and the first token is sampled. Preemption releases a sequence's KV and requeues it at the front. An idle session keeps its KV until LRU eviction needs the blocks.
 
 ### One engine step
 
-```mermaid
-flowchart TD
-    A([Step]) --> B["Evict LRU idle sessions until the head of the queue fits"]
-    B --> C["Plan: running sequences first, up to 8<br/>one shared budget of 128 prefill tokens"]
-    C --> D{"Enough free KV blocks?"}
-    D -- no --> E["Preempt the newest running sequence<br/>release its KV and requeue it at the front"] --> D
-    D -- yes --> F["Admit waiting requests in arrival order<br/>while slots, prefill budget and blocks remain"]
-    F --> G["Reserve each sequence's blocks"]
-    G --> H["One packed forward pass for every sequence"]
-    H --> I["Per sequence: advance its prefill or sample a token<br/>checkpoint KV at prompt end, EOS or max_tokens → Idle"]
-    I --> J([Token events and step telemetry])
-```
+![One engine step flowchart: evict LRU idle sessions until the head of the queue fits; plan running sequences first, up to 8, with one shared budget of 128 prefill tokens; check for enough free KV blocks, preempting the newest running sequence and requeuing it at the front if not; admit waiting requests in arrival order while slots, prefill budget and blocks remain; reserve each sequence's blocks; run one packed forward pass for every sequence; per sequence, advance its prefill or sample a token, checkpoint KV at prompt end, and move to Idle on EOS or max_tokens; emit token events and step telemetry.](engine-step.png)
 
-The scheduler is a pure planner. From the running queue, the waiting queue and the free block count, it returns the step's batch, each sequence's prefill chunk, and the sequences to preempt; the engine executes the plan. Running sequences always come before new admissions, so a burst of arrivals slows the users who are already decoding but never stops them.
+From the running queue, the waiting queue and the free block count, it returns the step's batch, each sequence's prefill chunk, and the sequences to preempt. The engine will then execute the plan. Running sequences always come before new admissions, so a burst of arrivals slows the users who are already decoding but never stops them.
 
 ### Source layout
 
