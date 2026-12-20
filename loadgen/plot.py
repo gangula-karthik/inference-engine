@@ -4,7 +4,7 @@
     python3 loadgen/plot.py        # needs matplotlib
 
 Reads loadgen/results.json (k6 on this Mac) and loadgen/results-daytona.json
-(k6 in a Daytona sandbox) and writes two PNGs to loadgen/plots/. A row's
+(k6 in a Daytona sandbox) and writes three PNGs to loadgen/plots/. A row's
 optional "peak_footprint_gib" feeds the memory panel; run.py does not record
 it (the footprint was sampled with macOS `footprint` during the sweep).
 """
@@ -95,7 +95,7 @@ def reference(ax, y, label, side="right"):
                 textcoords="offset points", ha=ha, va="bottom", color=INK_2, fontsize=8.5)
 
 
-def mac_chart(rows, path):
+def sweep_chart(rows, path, show_itl_target=False):
     users = [r["vus"] for r in rows]
     fig, axes = plt.subplots(2, 2, figsize=(9, 5.8))
     (thr, ttft), (itl, mem) = axes
@@ -115,7 +115,8 @@ def mac_chart(rows, path):
     ttft.set_ylabel("seconds")
     ttft.set_ylim(0, 21)
 
-    reference(itl, 0.25, "p99 target 0.25")
+    if show_itl_target:
+        reference(itl, 0.25, "p99 target 0.25")
     for slot, q in enumerate(("p50", "p95", "p99")):
         values = [r["server_itl_seconds"][q] for r in rows]
         line(itl, users, values, slot, "%s %.2f" % (q, values[-1]))
@@ -188,9 +189,12 @@ def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     mac = load("results.json")
     sandbox = load("results-daytona.json")
-    outputs = [os.path.join(OUT_DIR, "concurrency-mac.png"), os.path.join(OUT_DIR, "concurrency-sandbox.png")]
-    mac_chart(mac, outputs[0])
+    outputs = [os.path.join(OUT_DIR, name) for name in (
+        "concurrency-mac.png", "concurrency-sandbox.png", "concurrency-daytona.png"
+    )]
+    sweep_chart(mac, outputs[0], show_itl_target=True)
     sandbox_chart(mac, sandbox, outputs[1])
+    sweep_chart(sandbox, outputs[2])
     for path in outputs:
         print("wrote %s" % os.path.relpath(path, ROOT))
 

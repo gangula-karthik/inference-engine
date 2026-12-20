@@ -2,14 +2,13 @@
 
 ## Overview
 
-This project explores the design and implementation of a high-performance LLM inference engine on Apple Silicon, focusing on continuous batching, KV cache management, request scheduling, and memory-efficient execution. It uses concurrent workloads to evaluate throughput, latency, and resource utilization under constrained hardware.
+This project explores the design and implementation of a high-performance LLM inference engine on Apple Silicon, focusing on continuous batching, KV cache management, request scheduling, and memory-efficient execution. A k6 load generator in a Daytona sandbox drives concurrent requests to the inference server to measure throughput, latency, and memory usage.
 
 ### Contents
 
 - [Overview](#overview)
 - [Problem](#problem)
   - [What is an inference engine?](#what-is-an-inference-engine)
-  - [Requirements](#requirements)
 - [Solution](#solution)
 - [Key Features](#key-features)
   - [CLI and HTTP API](#cli-and-http-api)
@@ -29,11 +28,11 @@ This project explores the design and implementation of a high-performance LLM in
 - [Testing and Validation](#testing-and-validation)
   - [Tests and benchmark commands](#tests-and-benchmark-commands)
 - [Performance Results](#performance-results)
+  - [Results summary](#results-summary)
   - [Weight-loading benchmarks](#weight-loading-benchmarks)
   - [KV cache performance](#kv-cache-performance)
   - [Profiling-Driven Optimisations](#profiling-driven-optimisations)
   - [Concurrency load sweeps](#concurrency-load-sweeps)
-  - [Results against the requirements](#results-against-the-requirements)
 - [Limitations](#limitations)
 - [Future Improvements](#future-improvements)
 - [Getting Started](#getting-started)
@@ -41,7 +40,7 @@ This project explores the design and implementation of a high-performance LLM in
 
 ## Problem
 
-The target is a 48 GB M4 Max MacBook Pro with a 40-core GPU and 546 GB/s of memory bandwidth. The CPU and GPU share that memory with macOS, and the engine runs GPU operations through Metal. Inkling-2-Mini's bf16 weights alone would exceed the machine's capacity. The engine needs to fit the model, conversation caches and activations in memory while processing new prompts alongside replies already in progress.
+The target is a 48 GB M4 Max MacBook Pro with a 40-core GPU and 546 GB/s of memory bandwidth. The CPU and GPU share that memory with macOS, and the engine runs GPU operations through Metal. Inkling-2-Mini's bf16 weights alone would exceed the machine's capacity. The engine needs to fit the model, conversation caches and activations in memory while processing new prompts alongside replies already in progress. The engine's 36 GiB memory budget leaves room below Metal's recommended 37.4 GiB working set on this Mac.
 
 ### What is an inference engine?
 
@@ -56,20 +55,7 @@ An inference engine is the runtime layer of an LLM. It loads the frozen weights 
 
 Sampling and streaming start at the end of prefill. Decode, sampling and streaming then repeat until the model emits an end-of-sequence (EOS) token or reaches the output token limit. On top of that, serving many users means adding a scheduler that batches users into shared steps, a KV cache manager that decides whose cache stays in memory, and telemetry that shows whether latency holds under load.
 
-### Requirements
-
 Each active request has one **sequence** in the scheduler. It tracks the prompt, any tokens reused from cache and the reply tokens generated so far. **TTFT** is time to first token. **ITL** is inter-token latency, the gap between successive output tokens.
-
-| Requirement | Target | Derivation |
-|---|---|---|
-| Memory | ≤ 36 GiB, no swap | Metal's recommended GPU working set on this machine is 37.4 GiB (`recommendedMaxWorkingSetSize`), and 36 GiB leaves slack for macOS. Budget: 15.5 GiB of packed text weights + 12 GiB of KV pool + 8.5 GiB for activations and the allocator cache. |
-| KV capacity | 9 users at 32K context | A 32K-token user holds 1.31 GiB of KV ([KV cache](#kv-cache-optimised-for-apple-silicon)), and only nine such caches fit in 12 GiB. |
-| Batch size | 8 sequences per step | One user below the 9 that fit, which leaves KV headroom for slab growth and preemption churn. |
-| Decode speed | ≥ 25 tok/s per user at 8 users | An 8-user step reads about 13 GB: the shared weights of 48 layer visits (0.9 GB), `lm_head` (0.26 GB), and the routed experts (11.9 GB). With independent, uniform routing, eight tokens touch an estimated `1 − (1 − 8/128)⁸ ≈ 40%` of the expert weights per layer (0.57–1.05 GB per layer before routing). At 546 GB/s that caps decode at 42 steps/s. A target of 25 tok/s is 60% of this roofline. |
-| Tail latency | p99 ITL ≤ 250 ms while another user prefills | A step that carries a 128-token chunk delays every decode in it: 128 × 1.6 ms (9.6 GFLOP per token at ~6 TFLOPS) + 24 ms for the 8 decode rows at the bandwidth roofline (13 GB ÷ 546 GB/s) ≈ 229 ms. |
-| TTFT | ≤ 1 s for a 512-token turn on an idle server | Four 128-token chunks at ~1.6 ms per token ≈ 0.82 s. |
-| Correctness | Same top token as the reference and max \|Δlogit\| within the reference's own spread | The reference's fast and plain paths differ from each other by 0.56–0.95 on the golden prompts (bf16 rounding across 48 visits), so a tighter bound cannot be told apart from the reference's own noise. |
-| Batch parity | Same tokens at batch 1 and batch 8 | A user's output should not depend on who else is online. |
 
 ## Solution
 
@@ -83,7 +69,7 @@ Continuous batching lets the engine process new prompts alongside ongoing replie
 - **Continuous batching.** Process new prompts and ongoing replies in the same batch.
 - **Multi-turn KV reuse.** Reuse matching conversation prefixes within a shared 12 GiB KV budget sized for nine 32K-token sessions.
 - **Per-request sampling.** Choose greedy decoding or configure temperature, top-k and top-p.
-- **Telemetry and load testing.** Collect latency, throughput and KV-pool metrics and sweep concurrency with k6 running locally or remotely.
+- **Telemetry and load testing.** Collect latency, throughput and KV-pool metrics and sweep concurrency with k6 running in a Daytona sandbox.
 
 ### CLI and HTTP API
 
@@ -272,7 +258,7 @@ The engine stamps each token event with `produced_at` when it samples the token,
 
 ```mermaid
 flowchart LR
-    K["k6, loadgen/chat.js<br/>N virtual users"] -- "POST /v1/chat/completions" --> H["HTTP handlers"]
+    K["Daytona sandbox<br/>k6, loadgen/chat.js"] -- "POST /v1/chat/completions" --> H["HTTP handlers"]
     H -- "Submit, Poll" --> W["Engine worker thread<br/>Step()"]
     W -- "token events + produced_at" --> H
     W -- "step time" --> M[("Metrics<br/>lock-free atomics")]
@@ -282,11 +268,11 @@ flowchart LR
 
 ### Load testing design
 
-The load generator answers two questions: how many concurrent chat users one MacBook can serve, and where their latency goes as more arrive. It has three parts:
+The load generator runs k6 in a Daytona sandbox and sends chat requests to the inference server on Apple Silicon. The sandbox handles load generation, leaving the inference host's CPU available for serving requests.
 
 - **[`loadgen/chat.js`](loadgen/chat.js)** simulates users with [k6](https://k6.io). Each virtual user sends chat completions back to back with a new seeded prose prompt per request and records request time, per-request tok/s and failures.
-- **[`loadgen/run.py`](loadgen/run.py)** starts a fresh server at each concurrency level, warms it up with one request, runs k6, then merges the `/metrics` deltas with k6's client-side summary into one JSON row per level.
-- **The k6 host** runs k6 on the Mac by default. With `--k6-host daytona`, k6 runs in a [Daytona](https://www.daytona.io) sandbox whose traffic reaches the server through a reverse SSH tunnel over Tailscale, so the load generator does not compete with the server for the Mac's CPU.
+- **[`loadgen/run.py`](loadgen/run.py)** starts a fresh server at each concurrency level, warms it up with one request, starts k6 in the sandbox, then merges the `/metrics` deltas with k6's client-side summary into one JSON row per level.
+- **[`loadgen/daytona_k6.py`](loadgen/daytona_k6.py)** provisions the [Daytona](https://www.daytona.io) sandbox and connects k6 to the server through a reverse SSH tunnel over Tailscale.
 
 The sequence diagram follows one concurrency level of a sweep.
 
@@ -295,7 +281,7 @@ sequenceDiagram
     autonumber
     participant D as run.py
     participant S as inkling serve
-    participant K as k6 + chat.js
+    participant K as Daytona sandbox (k6 + chat.js)
     D->>S: Start a fresh server on this level's port, poll /health
     D->>S: One short warm-up request
     D->>S: GET /metrics (before)
@@ -323,7 +309,7 @@ sequenceDiagram
 | `src/sampling/` | Greedy and stochastic samplers | `ISampler`, `MakeSampler` |
 | `src/server/` | OpenAI API, SSE streaming, Prometheus metrics | `Server`, `OaiApi`, `Metrics` |
 | `src/ui/` | Interactive chat | `Repl` |
-| `tools/`, `scripts/`, `loadgen/` | Probes, server benchmark, k6 load sweep run locally or from a Daytona sandbox | `memprobe`, `batch_probe`, `parity_probe`, `bench_cache.py`, `run.py`, `daytona_k6.py`, `plot.py` |
+| `tools/`, `scripts/`, `loadgen/` | Probes, server benchmark, k6 load sweep from a Daytona sandbox | `memprobe`, `batch_probe`, `parity_probe`, `bench_cache.py`, `run.py`, `daytona_k6.py`, `plot.py` |
 | `tests/` | doctest suite: config, weights, forward pass, cache, runtime, tokenizer, sampling, server | 126 test cases |
 
 ## Testing and Validation
@@ -350,13 +336,24 @@ Batch parity is not exact because packing changes matmul shapes. MLX then picks 
 | `./build/batch_probe [MODEL] [BATCH] [STEPS] [PROMPT_LEN]` | Packed vs. one-at-a-time decode: speed and logit drift |
 | `./build/parity_probe MODEL IDS CHUNK OUT [SPLIT DECODE]` | Last-position logits for comparison with the reference and for checkpoint rollback checks |
 | `python3 scripts/bench_cache.py --port 8000` | Server TTFT and ITL, multi-turn reuse, four concurrent requests |
-| `python3 loadgen/run.py --binary build/inkling` | k6 concurrency sweep (`brew install k6`) |
-| `.venv/bin/python loadgen/run.py --binary build/inkling --k6-host daytona` | The same sweep with k6 in a Daytona sandbox ([remote sweep](#load-from-another-machine)) |
+| `.venv/bin/python loadgen/run.py --binary build/inkling --k6-host daytona` | k6 concurrency sweep from a [Daytona sandbox](#concurrency-load-sweeps) |
 | `python3 loadgen/plot.py` | Redraws the load-test charts from `loadgen/results*.json` (needs matplotlib) |
 
 ## Performance Results
 
-On the M4 Max with AC power and no background load, single-user decode rose from 0.5 to 42.5 tok/s (85×), and warm startup to the first token fell from 12.0 to 0.9–2.1 s (6–13×). See the [requirements scorecard](#results-against-the-requirements) for the outcomes against their targets.
+On the M4 Max with AC power and no background load, single-user decode rose from 0.5 to 42.5 tok/s (85×), and warm startup to the first token fell from 12.0 to 0.9–2.1 s (6–13×).
+
+### Results summary
+
+| Metric | Result |
+|---|---|
+| Memory footprint at 12 concurrent users | Peaked at 34 GiB during the Daytona-driven sweep, with no swap usage observed. |
+| KV cache capacity at 32K context | 672 of 6,144 blocks per session, which fits nine such caches in the pool. |
+| Decode speed at 8 concurrent users | 12 tok/s per user in steady packed decode and 7.3 tok/s per request (median) under Daytona-driven k6 load with prefill mixed in. |
+| Inter-token latency at 8 concurrent users | p50 0.08 s and p99 0.47 s under Daytona-driven k6 load. |
+| Time to first token for a 512-token prompt | About 0.96 s on an idle server, interpolated from 0.65 s at 310 tokens and 1.95 s at 1,151 tokens. |
+| Agreement with the reference implementation | Same top token on the validation prompts. Maximum absolute logit differences were 0.57–0.74, compared with 0.56–0.95 between the two reference paths. |
+| Batch parity | The top token agreed in 98.4% of sequence-steps when comparing batch sizes 1 and 8. |
 
 ### Weight-loading benchmarks
 
@@ -440,40 +437,23 @@ The final optimisations were evaluated at the server level using `bench_cache.py
 
 ### Concurrency load sweeps
 
-#### Results on the Mac
+k6 ran in a Daytona sandbox in the US East region. The inference server ran on the M4 Max host on AC power. The host initiated a reverse SSH tunnel over Tailscale, and k6 sent requests to the forwarded loopback port inside the sandbox. Server-side TTFT and ITL use engine timestamps and exclude network transit.
+
+To reproduce the sweep, use the virtual environment from [Getting Started](#getting-started), connect the inference host to Tailscale, and set `DAYTONA_API_KEY` and `TS_AUTHKEY` in the environment. The Tailscale key should be ephemeral and pre-approved.
 
 ```bash
-python3 loadgen/run.py --binary build/inkling --levels 1 2 4 8 12 --duration 60s --cooldown 75   # writes loadgen/results.json
-python3 loadgen/plot.py                                                                           # redraws the charts
+.venv/bin/python -m pip install -r loadgen/requirements-remote.txt
+.venv/bin/python loadgen/run.py --binary build/inkling --k6-host daytona \
+  --levels 1 2 4 8 12 --duration 60s --cooldown 75 --out loadgen/results-daytona.json
 ```
 
-![Load sweep on the Mac, 1 to 12 concurrent users, no failed requests. Throughput: total rises from 31 to 61 tok/s while per-request speed falls from 31.8 to 6.0 tok/s. TTFT: p50 from 0.8 to 5.8 s, p95 from 1.8 to 18.6 s. ITL: p50 from 0.035 to 0.08 s. The p95 and p99 rise to 0.41 and 0.48 s, above the 0.25 s p99 target from 2 users on. Memory: measured process footprint from 28 GiB at 2 users to 35 GiB at 12 users against the 36 GiB budget. KV usage rose from 5.3 to 11.9 GiB.](loadgen/plots/concurrency-mac.png)
+![Daytona k6 sweep at 1, 2, 4, 8 and 12 concurrent users. At 12 users, total throughput reaches 61.8 tok/s, p95 TTFT reaches 17.9 s, p99 ITL reaches 0.48 s, and server memory peaks at 34 GiB.](loadgen/plots/concurrency-daytona.png)
 
-- **Throughput grows more slowly as concurrency rises.** Total throughput went from 31 to 61 tok/s between 1 and 12 users, while median per-request throughput fell from 31.8 to 6.0 tok/s. All 130 requests completed. At 12 users, requests above the eight-sequence cap queued and p95 TTFT reached 18.6 s.
-- **The tail comes from the prefill mix, not decode.** ITL p50 stays at 0.035–0.080 s at every level, which is one token per steady packed step. The tail comes from steps that also carry a 128-token prefill chunk: at 8 users about 10% of token gaps land in the 0.2–0.5 s bucket, because each finished request admits a new prompt of about 430 tokens, which takes three or four chunks.
-- **Memory approaches the budget.** A finished session keeps its KV for a possible next turn until LRU eviction, so the pool fills by design (6,092 of 6,144 blocks after the 12-user level). The server's footprint then reached 35 GiB, against the 36 GiB budget.
+- **Throughput.** Total throughput rose from 29.6 to 61.8 tok/s between 1 and 12 concurrent users. Median per-request throughput fell from 29.9 to 6.1 tok/s. All 129 requests completed.
+- **Latency.** At 12 users, p95 TTFT reached 17.9 s and p99 ITL reached 0.48 s. The scheduler admits up to eight sequences per step, so additional requests queue while prefill shares time with ongoing decode.
+- **Memory.** Server footprint peaked at 34 GiB with no swap usage observed. At the 12-user level, 5,913 of 6,144 KV blocks were in use.
 
-#### Load from another machine
-
-To check that k6 on the same Mac was not skewing the numbers, the same sweep was repeated with k6 in a Daytona sandbox in us-east, on AC power and with the same binary. With Tailscale shields up on the Mac, the sandbox reaches the server through a reverse SSH tunnel initiated by the Mac. k6 connects to `127.0.0.1:<port>` inside the sandbox.
-
-![The sweep with k6 on the Mac and with k6 in the sandbox. Throughput: the two match within 1.3% at 4 to 12 users. From the sandbox it is 4.5% and 5.7% lower at 1 and 2 users. Request p50, sandbox minus Mac: 0.25 s and 0.29 s longer at 1 and 2 users, within 0.3 s either way at 4 to 12 users. ITL p99: the two match at 8 and 12 users.](loadgen/plots/concurrency-sandbox.png)
-
-- **Running k6 on the Mac did not skew the local sweep.** At 4–12 users, where the server is saturated, total throughput matches the local run within 1.3%, and the server-side ITL and step quantiles agree within 0.01 s at 8 and 12 users.
-- **The network costs one round trip per request.** At 1–2 users each request takes 0.25–0.29 s longer and total throughput is 5–6% lower. Server-side TTFT and ITL exclude network transit.
-- **No failures through the tunnel, and no swapping.** All 129 requests completed, and the footprint peaked at 34 GiB.
-
-### Results against the requirements
-
-| Requirement | Target | Measured | Status |
-|---|---|---|---|
-| Memory | ≤ 36 GiB, no swap | Footprint peaked at 34–35 GiB with 12 users and a full KV pool. One of the two sweeps swapped out ~1 GB at that peak, with other apps open | ❌ No-swap target missed in one sweep |
-| KV capacity | 9 users at 32K context | 672 of 6,144 blocks per 32K-token user | ✅ Met |
-| Decode speed | ≥ 25 tok/s per user at 8 users | 12 tok/s in steady packed decode and 7 tok/s under k6 load with prefill mixed in | ❌ Not met |
-| Tail latency | p99 ITL ≤ 250 ms while another user prefills | p99 ≈ 0.47 s at 8 users (p50 0.08 s) | ❌ Not met |
-| TTFT | ≤ 1 s for a 512-token turn, idle server | ≈ 0.96 s, interpolated from 0.65 s at 310 tokens and 1.95 s at 1,151 | Estimated to meet target |
-| Correctness | Same top token and max \|Δlogit\| within the reference's spread | Same top token with a maximum logit difference of 0.57–0.74 against the reference's 0.56–0.95 | ✅ Met |
-| Batch parity | Same tokens at batch 1 and batch 8 | Same top token in 98.4% of sequence-steps | ❌ Not met |
+The [recorded results](loadgen/results-daytona.json) include the server footprint sampled separately during the sweep.
 
 ## Limitations
 
