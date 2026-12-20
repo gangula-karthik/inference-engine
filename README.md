@@ -337,41 +337,75 @@ Coalescing also improved decoding throughput from 0.9 to 1.1 tokens/s. This was 
 
 Overall, the new loader moves weight loading out of the first inference pass, reduces unnecessary reads and makes the server available much earlier.
 
-### Profiling-driven optimizations
+### Profiling-Driven Optimisations
 
-A CPU flame graph and GPU traces of the restructured engine ranked the costs. Each fix was measured in paired runs and kept only if the generated tokens stayed identical or moved closer to the reference. Every row below was re-measured on the same idle machine with the saved binary of that stage (memprobe, 23-token prompt, 32 decode steps):
+After restructuring the engine, CPU flame graphs and GPU traces were used to identify the main performance bottlenecks. Each optimisation was tested through paired runs and retained only if generated tokens remained identical or became closer to the reference output.
 
-| Stage | What it removed | Decode | Peak memory |
-|---|---|---|---|
-| Start: restructured KV cache | — | 2.0 tok/s | 24.5 GB |
-| MoE through `gather_qmm` | Per token: a CPU sync to group routes, about 57K small GPU dispatches, and a bf16 copy of every routed expert | 26.5 tok/s | 24.1 GB |
-| Last-row `lm_head`, in-buffer sink row, GPU sampling | `lm_head` over every prompt row, per-visit history copies, a 201K-logit copy to the host | 26.4 tok/s | 24.1 GB |
-| `mx::compile` on elementwise chains | One kernel per op in the softcapped SwiGLU, the loop's message gate and the L2 clip | 27.4 tok/s | 24.1 GB |
-| Vision tower not loaded | 0.6 GB of unused weights | 27.4 tok/s | 23.5 GB |
-| Packed attention, embedding and `lm_head` (`quantized_matmul`) | bf16 copies of 4-bit weights: 3.6× the bytes on every read | 41.0 tok/s | 17.2 GB |
-| Code cleanup (layers built once) | Nothing measurable; same tokens | 42.5 tok/s | 17.2 GB |
+All measurements below were taken on the same idle machine using the saved binary from each stage (`memprobe`, 23-token prompt and 32 decode steps).
 
-Two rows need a note. The third row leaves short-prompt decode unchanged: its savings grow with context and prompt length, and the host copy it removes cost about 10% while the CPU was busy in the original measurement. The last row is within run-to-run noise: interleaved runs of the binaries before and after the cleanup gave 41.6–43.1 and 41.9–43.6 tok/s with identical tokens.
+#### Performance improvements
 
-**Packing sequences into one pass** (`tools/batch_probe`, 32 decode steps):
+| Optimisation                                                       | Main bottleneck removed                                                                     | Decode speed | Peak memory |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- | -----------: | ----------: |
+| Initial restructured KV cache                                      | Baseline                                                                                    |    2.0 tok/s |     24.5 GB |
+| MoE using `gather_qmm`                                             | CPU synchronisation, \~57K small GPU dispatches and repeated expert-weight copies per token |   26.5 tok/s |     24.1 GB |
+| Last-row `lm_head`, in-buffer sink and GPU sampling                | Unnecessary prompt-row computation, KV history copies and host-side logit transfer          |   26.4 tok/s |     24.1 GB |
+| `mx::compile` on elementwise operations                            | Excessive kernel launches in SwiGLU, message gating and L2 clipping                         |   27.4 tok/s |     24.1 GB |
+| Remove unused vision tower                                         | 0.6 GB of unnecessary weights                                                               |   27.4 tok/s |     23.5 GB |
+| Packed attention, embedding and `lm_head` using `quantized_matmul` | Repeated bf16 expansion of 4-bit weights, which used 3.6× more memory bandwidth per read    |   41.0 tok/s |     17.2 GB |
+| Code cleanup (build layers once)                                   | Reduced redundant setup, with no measurable performance change                              |   42.5 tok/s |     17.2 GB |
 
-| Users | One at a time | Packed | Speed-up | Total | Per user |
-|---|---|---|---|---|---|
-| 4 | 0.099 s/step | 0.050 s/step | 2.0× | 80 tok/s | 20 tok/s |
-| 8 | 0.205 s/step | 0.081 s/step | 2.5× | 99 tok/s | 12 tok/s |
+- The third optimisation has little impact on short-prompt decoding. Its benefits increase with longer prompts and contexts. Removing the host-side logit transfer was particularly useful, as it previously consumed around 10% of execution time while competing for CPU resources.
+- The final code cleanup produced no statistically meaningful improvement. Interleaved runs showed 41.6–43.1 tok/s before cleanup and 41.9–43.6 tok/s afterwards, with identical generated tokens. The difference is within normal run-to-run variation.
 
-A packed step runs every per-token operation (projections, norms, MoE, `lm_head`) once over all rows. Attention and the short convolutions still run once per sequence, because each sequence has its own KV and conv state.
+#### Batching multiple users
 
-**Where the time goes.** A single-user decode token reads about 3.0 GB (8 of 128 experts in each of the 48 visits, the shared weights of every visit, and `lm_head`), so the bandwidth roofline is about 180 tok/s; measured decode reaches 24% of it. An 8-user step reads about 4.3× the bytes of a 1-user step but takes only 3.2× the time. Time therefore does not track bytes: a large part of each step is fixed overhead (kernel launches and graph building across 48 layer visits), which is why batching more work into each kernel pays off.
+The next optimisation focused on processing multiple sequences together rather than executing each request independently.
 
-**At the server** (`scripts/bench_cache.py` against a fresh `inkling serve`):
+Using `tools/batch_probe` with 32 decode steps:
 
-| Metric | Before KV restructure | After KV restructure | Now |
-|---|---|---|---|
-| TTFT, 310 / 1,151 / 4,537-token prompt | 18.9 / 57.3 / 224.0 s | 17.2 / 56.5 / 234.3 s | 0.65 / 1.95 / 7.83 s |
-| ITL mean / p99 at 4,537 tokens | 0.628 / 1.905 s | 0.595 / 1.274 s | 0.026 / 0.056 s |
-| Next turn of a 1.2K-token chat | full re-prefill | full re-prefill | 0.18 s (2.36 s cold) |
-| 4 concurrent requests, wall time | 181.3 s | 154.1 s | 4.37 s |
+| Users | Sequential execution | Packed execution | Speed-up | Total throughput | Per-user throughput |
+| ----- | -------------------: | ---------------: | -------: | ---------------: | ------------------: |
+| 4     |         0.099 s/step |     0.050 s/step |     2.0× |         80 tok/s |            20 tok/s |
+| 8     |         0.205 s/step |     0.081 s/step |     2.5× |         99 tok/s |            12 tok/s |
+
+A packed step processes all sequences together, running shared operations such as projections, normalisation, MoE and `lm_head` once across the combined batch.
+
+Attention and short convolutions remain sequence-specific because each user maintains independent KV caches and convolution states.
+
+This reduces repeated execution overhead and allows the GPU to process more work per kernel launch.
+
+#### Understanding the remaining bottleneck
+
+A single-user decode step reads approximately 3.0 GB of model weights. This includes the selected 8 of 128 experts across the 48 layer visits, shared layer weights and `lm_head`.
+
+Given the available memory bandwidth, the theoretical throughput ceiling is approximately 180 tok/s. Actual decoding reaches around 24% of this limit.
+
+Interestingly, an 8-user step reads approximately 4.3× more data than a single-user step but takes only 3.2× as long.
+
+This suggests that execution time is not determined by memory bandwidth alone. A significant portion comes from fixed overhead, particularly kernel launches and graph construction across the 48 layer visits.
+
+Batching helps reduce this overhead by processing more sequences within the same operations, improving overall GPU utilisation.
+
+#### End-to-end server performance
+
+The final optimisations were evaluated at the server level using `bench_cache.py` against a fresh `inkling serve` instance.
+
+| Metric                                   | Before KV restructure |  After KV restructure |                  Current |
+| ---------------------------------------- | --------------------: | --------------------: | -----------------------: |
+| TTFT (310 / 1,151 / 4,537-token prompts) | 18.9 / 57.3 / 224.0 s | 17.2 / 56.5 / 234.3 s | **0.65 / 1.95 / 7.83 s** |
+| ITL mean / p99 at 4,537 tokens           |       0.628 / 1.905 s |       0.595 / 1.274 s |      **0.026 / 0.056 s** |
+| Next turn of a 1.2K-token chat           |       Full re-prefill |       Full re-prefill | **0.18 s (2.36 s cold)** |
+| 4 concurrent requests (wall time)        |               181.3 s |               154.1 s |               **4.37 s** |
+
+The results show that the improvements extend beyond raw decoding speed:
+
+- **Faster prompt processing:** TTFT drops substantially across all prompt lengths.
+- **Lower generation latency:** ITL p99 at 4,537 tokens falls from 1.905 s to 0.056 s.
+- **Better conversation reuse:** Subsequent turns reuse cached prefixes instead of repeating the entire prefill.
+- **Higher concurrency:** Four simultaneous requests complete in 4.37 seconds, compared with 181.3 seconds before the KV restructure.
+
+Overall, profiling helped identify and remove bottlenecks across the entire inference pipeline, from expert routing and memory allocation to kernel execution and batching. The biggest gains came from reducing unnecessary data movement and making better use of GPU operations, rather than simply increasing computational throughput.
 
 ### Telemetry
 
