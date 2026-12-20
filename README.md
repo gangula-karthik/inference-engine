@@ -113,7 +113,7 @@ Attention and short convolutions remain sequence-specific because each user main
 | Decision | Alternatives | Why | Cost |
 |---|---|---|---|
 | MLX as the tensor runtime | PyTorch MPS, raw Metal, NumPy | Native quantized matmuls (affine, nvfp4, mxfp8), `gather_qmm` for MoE, unified memory, lazy graphs with `compile` | Apple-only and lacks a paged-attention kernel |
-| Keep the large weight matrices packed | Dequantize to bf16 at load | About 28% of the bytes per weight read compared with bf16, with lower peak memory and faster single-user decode | Kernels must accept each quantization format |
+| Keep the large weight matrices packed | Dequantize to bf16 at load | About 28% of the bytes per weight read compared with bf16, with lower peak memory and faster single-user decode | Kernels must support each quantization format. Packed and bf16 kernels can round differently, which can lead to small differences in logits. |
 | MoE through `gather_qmm` with sorted routes | Dequantize and matmul each routed expert | One fused kernel per projection reduces expert dispatches and copies | Must copy the reference's route sorting and nvfp4 scale exactly to match it |
 | Continuous batching with 128-token prefill chunks | Static batches, whole-prompt prefill | Long prompts can make progress between decode steps | A step with a chunk still delays everyone in it |
 | One packed forward pass per step | One forward pass per sequence | The batch reuses shared weights and reduces dispatch overhead | Different matmul shapes change rounding, so batch parity is not exact |
