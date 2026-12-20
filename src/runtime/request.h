@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -13,6 +14,7 @@ struct TokenEvent {
     TokenId token = -1;
     std::string text;
     std::string error;
+    std::chrono::steady_clock::time_point produced_at{};
 };
 
 struct Sequence {

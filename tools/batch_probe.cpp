@@ -3,7 +3,7 @@
 // set B in one packed ForwardBatch step per token. Reports the largest logit
 // difference between the two and the per-step times.
 //
-//   batch_probe MODEL_DIR [BATCH] [STEPS]
+//   batch_probe MODEL_DIR [BATCH] [STEPS] [PROMPT_LEN]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
     const std::string model_dir = argc > 1 ? argv[1] : "models/Inkling-2-Mini-MLX-4bit";
     const int batch = argc > 2 ? std::max(1, std::atoi(argv[2])) : 4;
     const int steps = argc > 3 ? std::max(1, std::atoi(argv[3])) : 8;
+    const int prompt_len = argc > 4 ? std::max(1, std::atoi(argv[4])) : 20;
 
     auto config = ModelConfig::Load(model_dir + "/config.json");
     InklingModel model(config, Weights::Load(model_dir));
@@ -50,7 +51,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < batch; ++i) {
         // Distinct prompts of different lengths (ids from the ordinary vocab).
         std::vector<TokenId> prompt;
-        for (int t = 0; t < 20 + 7 * i; ++t) prompt.push_back(TokenId(1000 + 37 * i + 11 * t));
+        for (int t = 0; t < prompt_len + 7 * i; ++t) prompt.push_back(TokenId(1000 + 37 * i + 11 * t));
         solo.push_back(std::make_unique<KVCache>(config, pool));
         packed.push_back(std::make_unique<KVCache>(config, pool));
         mx::array a = model.Forward(prompt, *solo.back());
@@ -82,7 +83,8 @@ int main(int argc, char** argv) {
         t0 = std::chrono::steady_clock::now();
         std::vector<mx::array> b = model.ForwardBatch(inputs);
         mx::eval(b);
-        packed_s += Seconds(t0);
+        double step_s = Seconds(t0);
+        packed_s += step_s;
 
         float step_worst = 0.0f;
         int flips = 0;
@@ -93,7 +95,8 @@ int main(int argc, char** argv) {
             next[i] = ta;  // both sets continue with set A's tokens
         }
         worst = std::max(worst, step_worst);
-        std::printf("step %d: max|dlogit| %.4f, argmax flips %d\n", step, step_worst, flips);
+        std::printf("step %d: packed %.3f s, max|dlogit| %.4f, argmax flips %d\n",
+                    step, step_s, step_worst, flips);
     }
     std::printf("batch %d, %d steps: one-at-a-time %.3f s/step, packed %.3f s/step "
                 "(%.2fx); worst max|dlogit| %.4f\n",

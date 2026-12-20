@@ -14,6 +14,9 @@ __pycache__/
 models/
 *.safetensors
 
+# Load generator scratch (server logs, per-level k6 summaries)
+loadgen/logs/
+
 # Misc
 .DS_Store
 

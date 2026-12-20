@@ -119,7 +119,7 @@ Each step runs 48 layer applications across layers 0–5, three passes of looped
 
 ### Sampling, Streaming, and Telemetry
 
-The sampler filters only last-position logits per request, checks stop conditions, holds incomplete UTF-8 byte sequences, and streams text alongside live latency and cache counters.
+The sampler filters only last-position logits per request, checks stop conditions, holds incomplete UTF-8 byte sequences, and streams text alongside live latency and cache counters. The server exports the same view over HTTP at `/metrics` in Prometheus text format: request/failed/token counters, TTFT, ITL, and request-duration histograms (log-spaced buckets), plus engine gauges (queue depth, running/blocked sequences, sessions, KV pool occupancy). The load generator scrapes this endpoint to attribute per-token timing to each load level.
 
 ![alt text](image-6.png)
 
@@ -248,6 +248,52 @@ After the MoE, packed-weight and batching changes (memprobe, 23-token prompt, pa
 
 At 8 concurrent decodes a packed step takes 0.16 s (`tools/batch_probe`): ~49 tok/s aggregate, ~6 tok/s per user, short of the 25 tok/s target. Attention and short convolutions still run once per sequence, so dispatch count grows with the batch; batching decode attention across sequences is the next step.
 
+### Load testing
+
+`loadgen/` finds the machine's saturation point with [k6](https://k6.io) as the load driver:
+
+- `loadgen/chat.js` — the k6 script. Each virtual user sends non-streaming `/v1/chat/completions` requests with deterministic, varied prose prompts (~300 tokens) and `max_tokens=128`, recording client-side request latency and per-request tok/s (from `usage.completion_tokens`).
+- `loadgen/run.py` — the sweep driver. For each concurrency level it starts a **fresh** `inkling serve`, warms it with one short request, scrapes `/metrics`, runs k6 at that level for a fixed duration, and scrapes `/metrics` again. Histogram **bucket deltas** between the two scrapes give per-level TTFT/ITL/step quantiles that exclude the warmup request; the gauges show queue depth and KV occupancy under that load. An optional `--cooldown` rests the machine between levels: sustained GPU load degrades later levels by up to ~3× (a fresh server does not reset this — it is machine-wide), so the numbers below were taken with `--cooldown 75`.
+
+```
+python3 loadgen/run.py --levels 1 2 4 8 12 --duration 60s --cooldown 75
+```
+
+k6 itself measures request-level latency (it buffers responses, so it cannot time individual stream chunks); per-token timing comes from the server-side telemetry, which is the more accurate measurement anyway — it excludes HTTP buffering and measures generation directly. One design note: levels above the scheduler's 8-sequence cap are the interesting ones, because they show queueing behavior rather than just slower decoding.
+
+Aggregate throughput is completion tokens divided by level wall time, so it includes each level's tail request. TTFT/ITL/step quantiles come from histogram bucket deltas between the pre- and post-k6 `/metrics` scrapes, which excludes the warmup request.
+
+| VUs | reqs | failed | tok/s | TTFT p50 | TTFT p95 | ITL p50 | ITL p95 | step p50 | step p95 | KV blocks |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 4 | 0 | 6.4 | 6.7 | 9.7 | 0.13 | 0.20 | 0.13 | 0.20 | 835 |
+| 2 | 8 | 0 | 15.2 | 3.5 | 8.0 | 0.08 | 0.19 | 0.08 | 0.46 | 1512 |
+| 4 | 12 | 0 | 22.2 | 3.9 | 9.0 | 0.14 | 0.30 | 0.15 | 0.74 | 2187 |
+| 8 | 16 | 0 | 25.6 | 6.7 | 18.0 | 0.20 | 0.78 | 0.22 | 0.86 | 2864 |
+| 12 | 10 | 2 | 11.3 | 16.3 | 60.0 | 0.36 | 0.84 | 0.38 | 0.89 | 3197 |
+
+Two things this table records beyond the numbers themselves:
+
+- **The tool caught the machine's power state.** This sweep ran on battery with macOS Low Power Mode active (`pmset -g` reported `powermode 1`), and every level sat uniformly ~3× below an otherwise identical sweep on AC power earlier the same evening (single user: 5.5 tok/s and 6.7 s TTFT here vs 19 tok/s and 1.5 s on AC). The step histogram is what separated "the engine got slower" from "the machine got slower": the whole distribution shifted by the same factor, with no level-specific anomaly. Notably, aggregate throughput at 8 users moved much less than single-user latency (25.6 vs ~32 tok/s): a packed 8-sequence step costs only 1.7× a single-sequence step (0.22 s vs 0.13 s), so batching absorbs most of the clock deficit. Under Low Power Mode a 2-sequence step is even slightly *cheaper* than a 1-sequence one (0.08 s vs 0.13 s) — plausibly because larger, back-to-back steps hold the capped clocks up through the gaps. On AC power the ordering is the expected one.
+- **The saturation point is the prefill/decode interleave, not decode itself.** Aggregate throughput rises to 25.6 tok/s at 8 users and collapses at 12. At 8 users the step p50 of 0.22 s is the packed-batch regime `tools/batch_probe` measures in isolation (0.16–0.33 s depending on prompt length and machine state), but the p95 is 0.86 s: steps that carry a 128-token prefill chunk alongside the decode batch cost ~4× a steady decode step, and with ~300-token prompts arriving every time a request completes, the server spends much of its life in that regime — visible as ITL p95 0.78 s against a p50 of 0.20 s. Past the scheduler's 8-sequence cap, queueing takes over: TTFT p95 reaches 60 s (p99 92 s) at 12 VUs, aggregate falls to 11.3 tok/s, and 2 of 10 client connections were reset under the overload.
+
+So: this machine saturates around 8 concurrent users — ~26 tok/s aggregate on battery with Low Power Mode, ~32 on AC — with prefill interleaving, not decode, as the binding constraint. Batching decode attention across sequences (the same next step noted under the decode benchmarks) is what would push the saturation point higher.
+
 ## What I Skipped and Why
 
+- **The vision tower.** The checkpoint is multimodal; only the text stack is loaded. That keeps ~0.6 GB of weights off the GPU and out of the loader, and image inputs were out of scope.
+- **Speculative decoding.** The checkpoint ships a 3-layer MTP head (`mtp_config`) that could draft tokens for the target stack. Using it needs a second forward stack, draft-acceptance sampling, and KV rollback for rejected drafts — a project of its own. Single-token decode at ~31 tok/s met the target without it.
+- **Cross-session prefix sharing.** Two sessions with an identical system prompt still prefill it separately; sharing would need a paged-attention kernel that reads shared KV blocks in place (see the hybrid-cache decision). Same-session turns are served from KV via the prompt-end checkpoint instead.
+- **Batched decode attention.** Attention still runs once per sequence inside a packed step (see the decode-path note); past 8 concurrent users this shows up as per-user throughput, not correctness.
+- **HTTP hardening.** No auth, rate limiting, request-size caps, or HTTPS — the server is a single-user localhost endpoint behind the shared CLI/engine core. Connections are HTTP/1.1 on a bounded thread pool.
+- **Chasing the parity targets.** Remaining logit drift vs. the reference is bounded and documented in the validation section rather than chased past the point of diminishing returns; it is a quantization-order effect, and generated text is unaffected in practice.
+
 ## References
+
+- [MLX](https://ml-explore.github.io/mlx/) (C++ API, v0.33.0) — tensor runtime: quantized matmuls, `gather_qmm`, `mx::compile`, Metal unified memory.
+- [cpp-httplib](https://github.com/yhirose/cpp-httplib) — HTTP server.
+- [simdjson](https://github.com/simdjson/simdjson) — JSON parsing.
+- [doctest](https://github.com/doctest/doctest) — test framework.
+- [k6](https://k6.io) — load generator.
+- `lmstudio-community/Inkling-2-Mini-MLX-4bit` — the model checkpoint.
+- [vLLM](https://github.com/vllm-project/vllm) — studied for scheduler, paged-KV, and continuous-batching design; no code taken from it.
+- [Efficient Memory Management for LLM Serving with PagedAttention](https://arxiv.org/abs/2309.06180) — the paged-KV idea behind the block pool.

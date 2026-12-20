@@ -224,6 +224,7 @@ struct Engine::Impl {
         ev.kind = TokenEvent::Kind::Token;
         ev.token = token;
         ev.text = tokenizer.Decode({token});
+        ev.produced_at = std::chrono::steady_clock::now();
         PushEvent(seq, std::move(ev));
         if (seq->generated >= size_t(std::max(1, seq->params.max_tokens)))
             Finish(seq, TokenEvent::Kind::Done, -1, "");
@@ -498,6 +499,17 @@ struct Engine::Impl {
         for (auto& [stamp, sid] : ordered) ids.push_back(sid);
         return ids;
     }
+
+    Engine::Stats Snapshot() const {
+        Engine::Stats s;
+        s.waiting = waiting.size();
+        s.running = running.size();
+        for (auto& [sid, q] : blocked) s.blocked += q.size();
+        s.sessions = sessions.size();
+        s.pool_free_blocks = pool.FreeBlocks();
+        s.pool_used_blocks = pool.UsedBlocks();
+        return s;
+    }
 };
 
 Engine::Engine(const ModelConfig& config, IModel& model, ITokenizer& tokenizer,
@@ -518,3 +530,5 @@ void Engine::Step() { impl_->Step(); }
 bool Engine::HasWork() const { return impl_->HasWork(); }
 
 std::vector<SequenceId> Engine::IdleSessions() const { return impl_->IdleSessions(); }
+
+Engine::Stats Engine::Snapshot() const { return impl_->Snapshot(); }

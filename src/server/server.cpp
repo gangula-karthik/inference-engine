@@ -1,7 +1,9 @@
 #include "server/server.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -12,6 +14,7 @@
 #include "chat/template.h"
 #include "core/gpu_stream.h"
 #include "runtime/engine.h"
+#include "server/metrics.h"
 #include "server/oai_api.h"
 #include "tokenizer/tokenizer.h"
 
@@ -39,13 +42,41 @@ void Server::Run() {
     auto ready = [this] { return slot_->ready.load(); };
     auto engine = [this] { return slot_->engine; };
 
+    using Clock = std::chrono::steady_clock;
+    auto elapsed = [](Clock::time_point from) {
+        return std::chrono::duration<double>(Clock::now() - from).count();
+    };
+    Metrics metrics;
+    struct TokenTiming {
+        Clock::time_point submitted;
+        Clock::time_point last_token;
+        bool first = true;
+        size_t tokens = 0;
+
+        // `produced` is stamped by the engine when the token was generated, so
+        // ITL reflects the real per-token cadence even when the HTTP handler
+        // drains several buffered events back to back.
+        void OnToken(Metrics& m, Clock::time_point produced) {
+            if (first) {
+                m.Ttft(std::chrono::duration<double>(produced - submitted).count());
+                first = false;
+            } else {
+                m.Itl(std::chrono::duration<double>(produced - last_token).count());
+            }
+            last_token = produced;
+            ++tokens;
+        }
+    };
+
     std::thread worker([&] {
         mx::set_default_stream(SharedGpuStream());
         std::unique_lock<std::mutex> lk(engine_mutex);
         while (true) {
             work_cv.wait(lk, [&] { return stopping.load() || (ready() && engine()->HasWork()); });
             if (stopping.load()) return;
+            const auto step_start = Clock::now();
             engine()->Step();
+            metrics.Step(std::chrono::duration<double>(Clock::now() - step_start).count());
             ++step_epoch;
             step_cv.notify_all();
             lk.unlock();
@@ -117,6 +148,7 @@ void Server::Run() {
         RequestId rid = submit(prompt, cr.params);
 
         if (!cr.stream) {
+            TokenTiming timing{Clock::now(), {}, true, 0};
             std::vector<TokenEvent> events;
             bool failed = false;
             std::string err;
@@ -133,10 +165,13 @@ void Server::Run() {
                     break;
                 }
                 if (ev->kind == TokenEvent::Kind::Done) break;
+                timing.OnToken(metrics, ev->produced_at);
                 TokenEvent clean = *ev;
                 clean.text = OaiApi::SanitizeDelta(*ev, thinking_id);
                 events.push_back(clean);
             }
+            metrics.Tokens(prompt_tokens, timing.tokens);
+            metrics.RequestFinished(failed, elapsed(timing.submitted));
             if (failed) {
                 res.status = 500;
                 res.set_content(OaiApi::ErrorResponse(err, "server_error"), "application/json");
@@ -149,9 +184,10 @@ void Server::Run() {
 
         res.status = 200;
         res.set_header("Cache-Control", "no-cache");
+        auto timing = std::make_shared<TokenTiming>(TokenTiming{Clock::now(), {}, true, 0});
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&, rid](size_t, httplib::DataSink& sink) -> bool {
+            [&, rid, timing, prompt_tokens](size_t, httplib::DataSink& sink) -> bool {
                 auto write = [&](const std::string& s) {
                     return sink.write(s.data(), s.size());
                 };
@@ -173,11 +209,14 @@ void Server::Run() {
                     TokenEvent clean = *ev;
                     clean.text = OaiApi::SanitizeDelta(*ev, thinking_id);
                     if (clean.text.empty()) continue;
+                    timing->OnToken(metrics, ev->produced_at);
                     if (!write(OaiApi::ChunkDelta(rid, model_name_, clean))) {
                         failed = true;
                         break;
                     }
                 }
+                metrics.Tokens(prompt_tokens, timing->tokens);
+                metrics.RequestFinished(failed, elapsed(timing->submitted));
                 if (failed) {
                     write("data: " +
                           OaiApi::ErrorResponse("generation failed", "server_error") + "\n\n");
@@ -199,6 +238,26 @@ void Server::Run() {
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         res.set_content(ready() ? "{\"status\": \"ok\"}" : "{\"status\": \"loading\"}",
                         "application/json");
+    });
+
+    svr.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
+        std::string out = metrics.Render();
+        if (ready()) {
+            Engine::Stats s;
+            {
+                std::lock_guard<std::mutex> lk(engine_mutex);
+                s = engine()->Snapshot();
+            }
+            out += "# HELP inkling_sequences Engine queue depths.\n";
+            out += "inkling_queue_waiting " + std::to_string(s.waiting) + "\n";
+            out += "inkling_sequences_running " + std::to_string(s.running) + "\n";
+            out += "inkling_sequences_blocked " + std::to_string(s.blocked) + "\n";
+            out += "inkling_sessions " + std::to_string(s.sessions) + "\n";
+            out += "# HELP inkling_kv_blocks KV superblock pool occupancy.\n";
+            out += "inkling_kv_blocks_free " + std::to_string(s.pool_free_blocks) + "\n";
+            out += "inkling_kv_blocks_used " + std::to_string(s.pool_used_blocks) + "\n";
+        }
+        res.set_content(out, "text/plain; version=0.0.4");
     });
 
     svr.Get("/v1/chat/completions", method_not_allowed);

@@ -33,6 +33,16 @@ public:
     bool HasWork() const;
     std::vector<SequenceId> IdleSessions() const;
 
+    struct Stats {
+        size_t waiting = 0;
+        size_t running = 0;
+        size_t blocked = 0;
+        size_t sessions = 0;
+        size_t pool_free_blocks = 0;
+        size_t pool_used_blocks = 0;
+    };
+    Stats Snapshot() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

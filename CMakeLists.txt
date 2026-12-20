@@ -65,6 +65,7 @@ add_library(engine
   src/runtime/engine.cpp
   src/sampling/samplers.cpp
   src/ui/repl.cpp
+  src/server/metrics.cpp
   src/server/oai_api.cpp
   src/server/server.cpp
 )
