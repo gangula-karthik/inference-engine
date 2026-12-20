@@ -149,3 +149,13 @@ std::vector<int> ModelConfig::LayerIndices() const {
 int ModelConfig::NumVisits() const {
   return static_cast<int>(LayerIndices().size());
 }
+
+int ModelConfig::GlobalVisits() const {
+  int count = 0;
+  for (int layer_idx : LayerIndices()) {
+    if (!LayerIsSliding(layer_idx)) {
+      ++count;
+    }
+  }
+  return count;
+}

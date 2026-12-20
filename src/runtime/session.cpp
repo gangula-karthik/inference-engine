@@ -1,7 +1,7 @@
 #include "runtime/session.h"
 
 Session::Session(SequenceId id, const ModelConfig& config, BlockPool& pool)
-    : id_(id), config_(config), pool_(pool), cache_(std::make_unique<KVCache>(config, pool)) {}
+    : id_(id), cache_(std::make_unique<KVCache>(config, pool)) {}
 
 Session::~Session() = default;
 

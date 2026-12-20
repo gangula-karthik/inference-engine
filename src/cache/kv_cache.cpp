@@ -16,10 +16,11 @@ KVCache::KVCache(const ModelConfig& config, BlockPool& pool)
       ring_cap_(2 * config.sliding_window_size) {
     order_ = config.LayerIndices();
     global_slot_.assign(order_.size(), -1);
+    ring_slot_.assign(order_.size(), -1);
     for (size_t v = 0; v < order_.size(); ++v) {
         if (config.LayerIsSliding(order_[v])) {
+            ring_slot_[v] = sliding_visits_++;
             rings_.emplace_back();
-            ++sliding_visits_;
         } else {
             global_slot_[v] = global_visits_++;
         }
@@ -46,6 +47,18 @@ void KVCache::ChargeRing() {
     }
     ring_charge_ = std::move(ids);
     ring_charged_ = true;
+}
+
+size_t KVCache::RingBlocksFor(const ModelConfig& config, const BlockPool& pool) {
+    if (pool.BlockBytes() == 0) return 0;
+    size_t sliding = 0;
+    for (int l : config.LayerIndices())
+        if (config.LayerIsSliding(l)) ++sliding;
+    if (sliding == 0) return 0;
+    const size_t bytes = sliding * 2 * size_t(config.num_key_value_heads) *
+                         size_t(2 * config.sliding_window_size) *
+                         size_t(config.head_dim) * 2;
+    return (bytes + pool.BlockBytes() - 1) / pool.BlockBytes();
 }
 
 size_t KVCache::RingBlocks() const {
@@ -263,19 +276,13 @@ KvPair KVCache::Append(int visit, const mx::array& k, const mx::array& v) {
         throw std::runtime_error("visit out of range");
     const int slot = global_slot_[visit];
     if (slot >= 0) return AppendSlab(slot, k, v);
-    int ring_idx = 0;
-    for (int i = 0; i < visit; ++i)
-        if (global_slot_[i] < 0) ++ring_idx;
-    return AppendRing(rings_[ring_idx], k, v);
+    return AppendRing(rings_[ring_slot_[visit]], k, v);
 }
 
 int KVCache::Offset(int visit) const {
     const int slot = global_slot_.at(visit);
     if (slot >= 0) return static_cast<int>(global_totals_[slot]);
-    int ring_idx = 0;
-    for (int i = 0; i < visit; ++i)
-        if (global_slot_[i] < 0) ++ring_idx;
-    return static_cast<int>(rings_[ring_idx].total);
+    return static_cast<int>(rings_[ring_slot_[visit]].total);
 }
 
 mx::array& KVCache::ConvState(int visit, int idx) {

@@ -29,6 +29,9 @@ public:
     size_t BytesResident() const;
 
 private:
+    const std::string& ResolveKey(const std::string& name) const;
+    std::string QuantKey(const std::string& key) const;
+
     mutable std::map<std::string, mx::array> tensors_;
     std::map<std::string, QuantInfo> quants_;
     std::map<std::string, std::string> aliases_;

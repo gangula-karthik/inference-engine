@@ -10,5 +10,5 @@ public:
 
 private:
     static std::string FormatEffort(double effort);
-    double thinking_effort_;
+    std::string effort_msg_;
 };

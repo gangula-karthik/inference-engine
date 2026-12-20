@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 #include <string>
 #include <vector>
 #include "cache/kv_cache.h"
@@ -6,6 +7,9 @@
 #include "core/types.h"
 #include "model/segments.h"
 #include "model/weights.h"
+
+class Attention;
+class SparseMoE;
 
 // One sequence in a batched step: the tokens to run and the cache they extend.
 struct SequenceInput {
@@ -31,6 +35,12 @@ public:
 class InklingModel : public IModel {
 public:
     InklingModel(const ModelConfig& config, Weights weights);
+    ~InklingModel() override;
+    InklingModel(const InklingModel&) = delete;
+    InklingModel& operator=(const InklingModel&) = delete;
+    InklingModel(InklingModel&&) = delete;
+    InklingModel& operator=(InklingModel&&) = delete;
+
     mx::array Forward(const std::vector<TokenId>& tokens, CacheView& cache) override;
     // Packs every sequence's tokens into one (1, N) batch: shared weights are
     // read once per step, and only attention and short-conv state are split
@@ -55,6 +65,8 @@ private:
 
     ModelConfig config_;
     Weights weights_;
+    std::vector<std::unique_ptr<Attention>> attn_layers_;
+    std::vector<std::unique_ptr<SparseMoE>> moe_layers_;
     bool capture_ = false;
     std::vector<mx::array> captured_inputs_;
     mx::array captured_pre_norm_;

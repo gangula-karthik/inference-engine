@@ -38,37 +38,23 @@ struct Engine::Impl {
     std::vector<Sequence*> running;
     std::map<RequestId, std::unique_ptr<Sequence>> sequences;
 
-    static size_t RingBlocksFor(const ModelConfig& config, BlockPool& pool) {
-        if (pool.BlockBytes() == 0) return 0;
-        size_t sliding = 0;
-        for (int l : config.LayerIndices())
-            if (config.LayerIsSliding(l)) ++sliding;
-        if (sliding == 0) return 0;
-        size_t bytes = sliding * 2 * size_t(config.num_key_value_heads) *
-                       size_t(2 * config.sliding_window_size) *
-                       size_t(config.head_dim) * 2;
-        return (bytes + pool.BlockBytes() - 1) / pool.BlockBytes();
-    }
-
     Impl(const ModelConfig& c, IModel& m, ITokenizer& t, SamplerFactory s, BlockPool& p)
         : config(c), model(m), tokenizer(t), make_sampler(std::move(s)), pool(p),
           scheduler(MakeBudget()) {
         block_tokens = pool.BlockTokens() > 0 ? pool.BlockTokens() : 64;
-        ring_blocks = RingBlocksFor(c, p);
+        ring_blocks = KVCache::RingBlocksFor(c, p);
         capacity_blocks = pool.BlockBytes() == 0 ? SIZE_MAX : pool.FreeBlocks() + pool.UsedBlocks();
     }
 
     StepBudget MakeBudget() {
         StepBudget b;
         b.block_tokens = pool.BlockTokens() > 0 ? pool.BlockTokens() : 64;
-        b.ring_blocks = int(RingBlocksFor(config, pool));
+        b.ring_blocks = int(KVCache::RingBlocksFor(config, pool));
         return b;
     }
 
     size_t BlocksFor(size_t tokens) const {
-        if (tokens == 0) return 0;
-        size_t per = (tokens + size_t(block_tokens) - 1) / size_t(block_tokens);
-        return ring_blocks + per;
+        return BlocksForTokens(tokens, block_tokens, int(ring_blocks));
     }
 
     bool HasWork() const { return !waiting.empty() || !running.empty() || !blocked.empty(); }
@@ -80,6 +66,19 @@ struct Engine::Impl {
 
     void PushEvent(Sequence* seq, TokenEvent ev) { seq->events.push_back(std::move(ev)); }
 
+    void PushError(Sequence* seq, std::string error) {
+        TokenEvent ev;
+        ev.kind = TokenEvent::Kind::Error;
+        ev.error = std::move(error);
+        PushEvent(seq, std::move(ev));
+        seq->state = RequestState::Idle;
+    }
+
+    void RemoveRunning(Sequence* seq) {
+        auto it = std::find(running.begin(), running.end(), seq);
+        if (it != running.end()) running.erase(it);
+    }
+
     void Finish(Sequence* seq, TokenEvent::Kind kind, TokenId token, std::string error) {
         TokenEvent ev;
         ev.kind = kind;
@@ -89,8 +88,7 @@ struct Engine::Impl {
             ev.text = tokenizer.Decode({token});
         PushEvent(seq, std::move(ev));
         seq->state = RequestState::Idle;
-        auto it = std::find(running.begin(), running.end(), seq);
-        if (it != running.end()) running.erase(it);
+        RemoveRunning(seq);
         SessionRecord& rec = sessions[seq->session];
         rec.active = 0;
         Unblock(seq->session);
@@ -235,16 +233,10 @@ struct Engine::Impl {
             return model.Forward(slice, sessions[seq->session].session->cache());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[engine] forward failed: %s\n", e.what());
-            size_t free_before = pool.FreeBlocks();
-            while (pool.FreeBlocks() < needed && EvictLruIdle(seq->session)) {}
-            while (pool.FreeBlocks() < needed) {
-                size_t before = running.size();
-                PreemptNewest(seq);
-                if (running.size() == before) break;
-            }
-            auto it = std::find(running.begin(), running.end(), seq);
-            if (it != running.end()) running.erase(it);
-            if (pool.FreeBlocks() < needed && running.empty() && !EvictLruIdle(seq->session)) {
+            const size_t free_before = pool.FreeBlocks();
+            const bool enough = EnsureBlocks(needed, seq);
+            RemoveRunning(seq);
+            if (!enough && running.empty() && !EvictLruIdle(seq->session)) {
                 Finish(seq, TokenEvent::Kind::Error, -1, "kv pool exhausted");
             } else if (pool.FreeBlocks() == free_before) {
                 Finish(seq, TokenEvent::Kind::Error, -1, e.what());
@@ -345,8 +337,7 @@ struct Engine::Impl {
             // persistent failure surfaces through RunForward's handling.
             std::fprintf(stderr, "[engine] batched forward failed: %s\n", e.what());
             for (const Work& w : work) {
-                auto it = std::find(running.begin(), running.end(), w.seq);
-                if (it != running.end()) running.erase(it);
+                RemoveRunning(w.seq);
                 Preempt(w.seq);
             }
             serial_next_ = true;
@@ -360,7 +351,10 @@ struct Engine::Impl {
             Sequence* head = waiting.front();
             auto it = sessions.find(head->session);
             size_t ctx = it != sessions.end() ? it->second.cached_tokens.size() : 0;
-            size_t need = BlocksFor(ctx + head->prompt.size() - head->prefill_pos) + 2;
+            size_t rem = head->prefill_pos < head->prompt.size()
+                ? head->prompt.size() - head->prefill_pos
+                : 0;
+            size_t need = BlocksFor(ctx + rem) + 2;
             if (pool.FreeBlocks() >= need) break;
             if (!EvictLruIdle()) break;
         }
@@ -375,8 +369,7 @@ struct Engine::Impl {
         Scheduler::Plan plan = scheduler.PlanStep(running, waiting, pool.FreeBlocks());
 
         for (Sequence* victim : plan.preempted) {
-            auto it = std::find(running.begin(), running.end(), victim);
-            if (it != running.end()) running.erase(it);
+            RemoveRunning(victim);
             Preempt(victim);
         }
 
@@ -409,11 +402,7 @@ struct Engine::Impl {
         RequestId rid = next_request++;
         if (prompt.empty()) {
             auto seq = std::make_unique<Sequence>();
-            TokenEvent ev;
-            ev.kind = TokenEvent::Kind::Error;
-            ev.error = "empty prompt";
-            seq->events.push_back(std::move(ev));
-            seq->state = RequestState::Idle;
+            PushError(seq.get(), "empty prompt");
             sequences[rid] = std::move(seq);
             return rid;
         }
@@ -453,16 +442,11 @@ struct Engine::Impl {
         seq->sampler = make_sampler(params);
         seq->block_tokens = block_tokens;
         seq->ring_blocks = int(ring_blocks);
-        seq->last_used = step_clock;
         sequences[rid] = std::move(seq);
 
         size_t projected = prompt.size();
         if (capacity_blocks != SIZE_MAX && BlocksFor(projected) + 1 > capacity_blocks) {
-            TokenEvent ev;
-            ev.kind = TokenEvent::Kind::Error;
-            ev.error = "prompt exceeds kv pool capacity";
-            PushEvent(raw, std::move(ev));
-            raw->state = RequestState::Idle;
+            PushError(raw, "prompt exceeds kv pool capacity");
             return rid;
         }
 

@@ -42,10 +42,7 @@ int main(int argc, char** argv) {
 
     auto config = ModelConfig::Load(model_dir + "/config.json");
     InklingModel model(config, Weights::Load(model_dir));
-    int global_visits = 0;
-    for (int l : config.LayerIndices())
-        if (!config.LayerIsSliding(l)) ++global_visits;
-    BlockPool pool(config.num_key_value_heads, config.head_dim, 64, global_visits,
+    BlockPool pool(config.num_key_value_heads, config.head_dim, 64, config.GlobalVisits(),
                    12ull << 30);
     KVCache cache(config, pool);
 

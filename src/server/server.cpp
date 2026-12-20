@@ -187,7 +187,8 @@ void Server::Run() {
         auto timing = std::make_shared<TokenTiming>(TokenTiming{Clock::now(), {}, true, 0});
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&, rid, timing, prompt_tokens](size_t, httplib::DataSink& sink) -> bool {
+            [this, &thinking_id, &metrics, &next_event, &elapsed, rid, timing,
+             prompt_tokens](size_t, httplib::DataSink& sink) -> bool {
                 auto write = [&](const std::string& s) {
                     return sink.write(s.data(), s.size());
                 };

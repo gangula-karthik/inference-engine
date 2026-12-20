@@ -1,6 +1,5 @@
 #pragma once
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include "core/model_config.h"
@@ -11,7 +10,6 @@ class IModel;
 class ITokenizer;
 class ISampler;
 class BlockPool;
-class Session;
 
 using SamplerFactory =
     std::function<std::unique_ptr<ISampler>(const SamplingParams&)>;

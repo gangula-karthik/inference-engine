@@ -8,7 +8,6 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
-#include <stdexcept>
 
 #include <simdjson.h>
 
@@ -163,20 +162,21 @@ bool SafetensorsArchive::Open(const std::string& dir) {
     if (by_shard.empty()) {
       return false;
     }
+    auto reset = [this]() {
+      files_.clear();
+      paths_.clear();
+      index_.clear();
+    };
     for (const auto& [shard, names] : by_shard) {
       SafetensorsFile file;
       if (!file.Open(dir + "/" + shard)) {
-        files_.clear();
-        paths_.clear();
-        index_.clear();
+        reset();
         return false;
       }
       size_t file_idx = files_.size();
       for (const auto& [name, _] : names) {
         if (file.Find(name) == nullptr) {
-          files_.clear();
-          paths_.clear();
-          index_.clear();
+          reset();
           return false;
         }
         index_[name] = file_idx;

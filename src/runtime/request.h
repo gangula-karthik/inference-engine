@@ -30,7 +30,6 @@ struct Sequence {
     int ring_blocks = 0;
     SamplingParams params;
     std::unique_ptr<ISampler> sampler;
-    uint64_t last_used = 0;
     std::deque<TokenEvent> events;
 
     size_t CachedTokens() const { return prefill_pos + output.size(); }
@@ -39,11 +38,15 @@ struct Sequence {
     bool PromptDone() const;
 };
 
-inline size_t Sequence::BlocksFor(size_t tokens) const {
+inline size_t BlocksForTokens(size_t tokens, int block_tokens, int ring_blocks) {
     if (tokens == 0) return 0;
-    if (block_tokens <= 0) return size_t(std::max(0, ring_blocks)) + 1;
-    size_t per = (tokens + size_t(block_tokens) - 1) / size_t(block_tokens);
+    const size_t per =
+        block_tokens > 0 ? (tokens + size_t(block_tokens) - 1) / size_t(block_tokens) : 1;
     return size_t(std::max(0, ring_blocks)) + per;
+}
+
+inline size_t Sequence::BlocksFor(size_t tokens) const {
+    return BlocksForTokens(tokens, block_tokens, ring_blocks);
 }
 
 inline bool Sequence::NeedsBlock() const {

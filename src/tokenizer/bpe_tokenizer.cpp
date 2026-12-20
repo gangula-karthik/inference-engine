@@ -1477,7 +1477,7 @@ bool BpeTokenizer::Load(const std::string& tokenizer_json_path) {
     std::sort(impl->added_by_len.begin(), impl->added_by_len.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
-    auto resolve_eos = [this, &impl, &tokenizer_json_path]() -> TokenId {
+    auto resolve_eos = [&impl, &tokenizer_json_path]() -> TokenId {
         for (const char* sibling : {"special_tokens_map.json", "tokenizer_config.json"}) {
             std::string path = DirOf(tokenizer_json_path) + sibling;
             if (!HasFile(path)) continue;

@@ -1,12 +1,10 @@
 #include <cstdio>
-#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
 
 #include "cache/block_pool.h"
-#include "chat/template.h"
 #include "core/gpu_stream.h"
 #include "core/model_config.h"
 #include "model/model.h"
@@ -76,10 +74,7 @@ int main(int argc, char** argv) {
     auto weights = Weights::Load(args.model_dir);
     auto model = std::make_unique<InklingModel>(config, std::move(weights));
 
-    int global_visits = 0;
-    for (int l : config.LayerIndices())
-        if (!config.LayerIsSliding(l)) ++global_visits;
-    BlockPool pool(config.num_key_value_heads, config.head_dim, 64, global_visits,
+    BlockPool pool(config.num_key_value_heads, config.head_dim, 64, config.GlobalVisits(),
                    kMemoryBudget);
 
     Engine engine(config, *model, *tokenizer,

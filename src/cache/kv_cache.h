@@ -51,6 +51,7 @@ public:
     size_t NumBlocks() const;
     size_t RingBlocks() const;
     size_t SlabBlocks() const;
+    static size_t RingBlocksFor(const ModelConfig& config, const BlockPool& pool);
 
 private:
     struct RingVisit {
@@ -83,6 +84,7 @@ private:
     int global_visits_ = 0;
     std::vector<int> order_;
     std::vector<int> global_slot_;
+    std::vector<int> ring_slot_;
     std::vector<RingVisit> rings_;
     mx::array slab_k_ = EmptyArray();
     mx::array slab_v_ = EmptyArray();

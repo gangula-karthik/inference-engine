@@ -1,12 +1,11 @@
 #pragma once
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+#include "chat/template.h"
 #include "core/types.h"
 
-class ChatTemplate;
 class Engine;
 class ITokenizer;
 
@@ -64,7 +63,6 @@ private:
 class Repl {
 public:
     Repl(Engine& engine, ITokenizer& tokenizer);
-    Repl(Engine& engine, ITokenizer& tokenizer, ChatTemplate& chat);
     void Run();
 
 private:
@@ -74,8 +72,7 @@ private:
 
     Engine& engine_;
     ITokenizer& tokenizer_;
-    ChatTemplate* chat_ = nullptr;
-    std::unique_ptr<ChatTemplate> owned_chat_;
+    ChatTemplate chat_;
     std::vector<ChatMessage> history_;
     std::optional<SequenceId> session_id_;
     TextDecoder decoder_;

@@ -42,7 +42,16 @@ mx::array AttentionResidual(const std::vector<mx::array>& states,
 InklingModel::InklingModel(const ModelConfig& config, Weights weights)
     : config_(config),
       weights_(std::move(weights)),
-      captured_pre_norm_(mx::array(0.0f)) {}
+      captured_pre_norm_(mx::array(0.0f)) {
+    attn_layers_.reserve(config_.num_layers);
+    moe_layers_.reserve(config_.num_layers);
+    for (int i = 0; i < config_.num_layers; ++i) {
+        attn_layers_.push_back(std::make_unique<Attention>(config_, weights_, i));
+        moe_layers_.push_back(std::make_unique<SparseMoE>(config_, weights_, i));
+    }
+}
+
+InklingModel::~InklingModel() = default;
 
 mx::array InklingModel::MessageController_(const std::string& prefix,
                                            const mx::array& x,
@@ -118,8 +127,8 @@ mx::array InklingModel::DecoderLayer_(int layer_idx, int visit,
     }
     mx::array q_in = qkv[0], k_in = qkv[1], v_in = qkv[2];
 
-    Attention attn(config_, weights_, layer_idx);
-    mx::array attn_out = attn.Forward(q_in, k_in, v_in, segs, visit);
+    mx::array attn_out =
+        attn_layers_[layer_idx]->Forward(q_in, k_in, v_in, segs, visit);
     mx::array attn_conv = ForEachSegment(segs, [&](const Segment& s) {
         return ShortConvolution(Rows(attn_out, s),
                                 weights_.Get(base + "attn_sconv.conv.weight"),
@@ -148,8 +157,7 @@ mx::array InklingModel::DecoderLayer_(int layer_idx, int visit,
         hidden = MessageController_(base + "controllers.mlp.", hidden,
                                     mx::take(*messages, 3, -2));
     }
-    SparseMoE moe(config_, weights_, layer_idx);
-    mx::array moe_out = moe.Forward(mx::astype(
+    mx::array moe_out = moe_layers_[layer_idx]->Forward(mx::astype(
         fwd::RmsNorm(hidden,
                      weights_.Get(base + "post_attention_layernorm.weight"), eps),
         dtype));

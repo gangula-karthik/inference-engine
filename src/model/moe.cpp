@@ -31,6 +31,16 @@ mx::array SoftcappedSwiGLU(const mx::array& up, const mx::array& gate,
                 mx::array(up_cap, mx::float32)})[0];
 }
 
+bool GatherQmmSupports(const QuantInfo& q) {
+    if (q.mode == "affine")
+        return (q.group_size == 32 || q.group_size == 64 || q.group_size == 128) &&
+               (q.bits >= 2 && q.bits <= 8 && q.bits != 7);
+    if (q.mode == "nvfp4") return q.group_size == 16 && q.bits == 4;
+    if (q.mode == "mxfp4") return q.group_size == 32 && q.bits == 4;
+    if (q.mode == "mxfp8") return q.group_size == 32 && q.bits == 8;
+    return false;
+}
+
 }  // namespace
 
 SparseMoE::SparseMoE(const ModelConfig& config, const Weights& weights,
@@ -44,16 +54,6 @@ SparseMoE::SparseMoE(const ModelConfig& config, const Weights& weights,
       route_scale_(config.route_scale),
       gate_cap_(config.mlp_gate_softcap),
       up_cap_(config.mlp_up_softcap) {}
-
-static bool GatherQmmSupports(const QuantInfo& q) {
-    if (q.mode == "affine")
-        return (q.group_size == 32 || q.group_size == 64 || q.group_size == 128) &&
-               (q.bits >= 2 && q.bits <= 8 && q.bits != 7);
-    if (q.mode == "nvfp4") return q.group_size == 16 && q.bits == 4;
-    if (q.mode == "mxfp4") return q.group_size == 32 && q.bits == 4;
-    if (q.mode == "mxfp8") return q.group_size == 32 && q.bits == 8;
-    return false;
-}
 
 mx::array SparseMoE::Project(const std::string& name, const mx::array& x,
                              const mx::array& indices, bool sorted) const {

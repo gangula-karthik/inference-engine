@@ -42,10 +42,7 @@ int main(int argc, char** argv) {
     auto t_load1 = std::chrono::steady_clock::now();
     std::printf("weights load: %.2f s\n", Secs(t_load0, t_load1));
 
-    int global_visits = 0;
-    for (int l : config.LayerIndices())
-        if (!config.LayerIsSliding(l)) ++global_visits;
-    BlockPool pool(config.num_key_value_heads, config.head_dim, 64, global_visits,
+    BlockPool pool(config.num_key_value_heads, config.head_dim, 64, config.GlobalVisits(),
                    12ull << 30);
     KVCache cache(config, pool);
 

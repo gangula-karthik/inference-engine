@@ -45,4 +45,5 @@ struct ModelConfig {
     bool LayerIsSliding(int layer_idx) const;
     std::vector<int> LayerIndices() const;
     int NumVisits() const;
+    int GlobalVisits() const;
 };

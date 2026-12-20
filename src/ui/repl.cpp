@@ -26,13 +26,7 @@ bool Contains(const std::vector<SequenceId>& ids, SequenceId id) {
 }  // namespace
 
 Repl::Repl(Engine& engine, ITokenizer& tokenizer)
-    : engine_(engine), tokenizer_(tokenizer) {
-    owned_chat_ = std::make_unique<ChatTemplate>(tokenizer);
-    chat_ = owned_chat_.get();
-}
-
-Repl::Repl(Engine& engine, ITokenizer& tokenizer, ChatTemplate& chat)
-    : engine_(engine), tokenizer_(tokenizer), chat_(&chat) {}
+    : engine_(engine), tokenizer_(tokenizer), chat_(tokenizer) {}
 
 void Repl::Run() {
     std::cout << "inkling chat — /exit quits, /new resets the session, /stats\n";
@@ -60,7 +54,7 @@ void Repl::HandleTurn(const std::string& line) {
     if (session_id_ && !Contains(before, *session_id_)) session_id_.reset();
 
     history_.push_back({"user", line});
-    std::vector<TokenId> full = tokenizer_.Encode(chat_->Render(history_));
+    std::vector<TokenId> full = tokenizer_.Encode(chat_.Render(history_));
 
     // The engine reuses whatever prefix of the conversation the session
     // already holds in KV and prefills only the rest.

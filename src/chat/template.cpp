@@ -27,20 +27,18 @@ std::string ChatTemplate::FormatEffort(double effort) {
 }
 
 ChatTemplate::ChatTemplate(const ITokenizer& tokenizer, double thinking_effort)
-    : thinking_effort_(thinking_effort) {
+    : effort_msg_(std::string(kSystemOpen) + "Thinking effort level: " +
+                  FormatEffort(thinking_effort) + kEndMessage) {
     (void)tokenizer;
-    FormatEffort(thinking_effort_);
 }
 
 std::string ChatTemplate::Render(const std::vector<ChatMessage>& messages) const {
-    const std::string effort_msg = std::string(kSystemOpen) + "Thinking effort level: " +
-                                   FormatEffort(thinking_effort_) + kEndMessage;
     std::string out;
     bool effort_emitted = false;
     for (const ChatMessage& msg : messages) {
         const bool is_system = msg.role == "system" || msg.role == "developer";
         if (!effort_emitted && !is_system) {
-            out += effort_msg;
+            out += effort_msg_;
             effort_emitted = true;
         }
         if (is_system) {
@@ -56,6 +54,6 @@ std::string ChatTemplate::Render(const std::vector<ChatMessage>& messages) const
         out += kEndMessage;
         if (msg.role == "assistant" || msg.role == "model") out += kModelEndSampling;
     }
-    if (!effort_emitted) out += effort_msg;
+    if (!effort_emitted) out += effort_msg_;
     return out;
 }

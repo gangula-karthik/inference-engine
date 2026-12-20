@@ -42,8 +42,20 @@ bool ValidRole(std::string_view role) {
     return role == "system" || role == "user" || role == "assistant";
 }
 
+std::string ChunkEnvelope(RequestId request, const std::string& model,
+                          const std::string& choice_json) {
+    std::string out;
+    out.reserve(choice_json.size() + model.size() + 128);
+    out += "data: {\"id\": " + IdField(request);
+    out += ", \"object\": \"chat.completion.chunk\"";
+    out += ", \"created\": " + std::to_string(UnixNow());
+    out += ", \"model\": \"" + EscapeJson(model) + "\"";
+    out += ", \"choices\": [" + choice_json + "]}\n\n";
+    return out;
+}
+
 std::string ParseMessages(simdjson::ondemand::value messages,
-                          std::vector<ChatMessage>& out, std::string& error) {
+                          std::vector<ChatMessage>& out) {
     if (messages.type() != simdjson::ondemand::json_type::array) {
         return "messages must be an array";
     }
@@ -102,80 +114,53 @@ std::optional<ChatCompletionRequest> OaiApi::ParseChatCompletion(const std::stri
     simdjson::padded_string padded(body);
     simdjson::ondemand::document doc;
     auto iter = parser.iterate(padded);
-    if (iter.error()) {
-        error = "invalid JSON body";
+    auto fail = [&error](std::string msg) -> std::optional<ChatCompletionRequest> {
+        error = std::move(msg);
         return std::nullopt;
-    }
+    };
+    if (iter.error()) return fail("invalid JSON body");
     doc = std::move(iter.value());
     if (doc.type() != simdjson::ondemand::json_type::object) {
-        error = "request body must be a JSON object";
-        return std::nullopt;
+        return fail("request body must be a JSON object");
     }
 
     ChatCompletionRequest req;
     bool have_messages = false;
     for (auto field : doc.get_object()) {
         std::string_view key;
-        if (field.unescaped_key().get(key)) {
-            error = "invalid JSON body";
-            return std::nullopt;
-        }
+        if (field.unescaped_key().get(key)) return fail("invalid JSON body");
         simdjson::ondemand::value v = field.value();
         if (key == "messages") {
-            std::string err = ParseMessages(v, req.messages, error);
-            if (!err.empty()) {
-                error = err;
-                return std::nullopt;
-            }
+            std::string err = ParseMessages(v, req.messages);
+            if (!err.empty()) return fail(std::move(err));
             have_messages = true;
         } else if (key == "model") {
             auto model = v.get_string();
-            if (model.error()) {
-                error = "model must be a string";
-                return std::nullopt;
-            }
+            if (model.error()) return fail("model must be a string");
             req.model = std::string(model.value());
         } else if (key == "temperature") {
             auto t = v.get_double();
-            if (t.error()) {
-                error = "temperature must be a number";
-                return std::nullopt;
-            }
+            if (t.error()) return fail("temperature must be a number");
             req.params.temperature = static_cast<float>(t.value());
         } else if (key == "top_p") {
             auto p = v.get_double();
-            if (p.error()) {
-                error = "top_p must be a number";
-                return std::nullopt;
-            }
+            if (p.error()) return fail("top_p must be a number");
             req.params.top_p = static_cast<float>(p.value());
         } else if (key == "top_k") {
             auto k = v.get_int64();
-            if (k.error()) {
-                error = "top_k must be an integer";
-                return std::nullopt;
-            }
+            if (k.error()) return fail("top_k must be an integer");
             req.params.top_k = static_cast<int>(k.value());
         } else if (key == "max_tokens") {
             auto m = v.get_int64();
-            if (m.error()) {
-                error = "max_tokens must be an integer";
-                return std::nullopt;
-            }
+            if (m.error()) return fail("max_tokens must be an integer");
             req.params.max_tokens = static_cast<int>(m.value());
         } else if (key == "stream") {
             auto s = v.get_bool();
-            if (s.error()) {
-                error = "stream must be a boolean";
-                return std::nullopt;
-            }
+            if (s.error()) return fail("stream must be a boolean");
             req.stream = s.value();
         }
     }
-    if (!have_messages) {
-        error = "missing required field: messages";
-        return std::nullopt;
-    }
+    if (!have_messages) return fail("missing required field: messages");
     return req;
 }
 
@@ -207,38 +192,25 @@ std::string OaiApi::ChatCompletionResponse(RequestId request, const std::string&
 }
 
 std::string OaiApi::ChunkHeader(RequestId request, const std::string& model) {
-    std::string out;
-    out += "data: {\"id\": " + IdField(request);
-    out += ", \"object\": \"chat.completion.chunk\"";
-    out += ", \"created\": " + std::to_string(UnixNow());
-    out += ", \"model\": \"" + EscapeJson(model) + "\"";
-    out += ", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\n";
-    return out;
+    return ChunkEnvelope(
+        request, model,
+        "{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}");
 }
 
 std::string OaiApi::ChunkDelta(RequestId request, const std::string& model,
                                const TokenEvent& event) {
     if (event.kind != TokenEvent::Kind::Token || event.text.empty()) return "";
-    std::string out;
-    out += "data: {\"id\": " + IdField(request);
-    out += ", \"object\": \"chat.completion.chunk\"";
-    out += ", \"created\": " + std::to_string(UnixNow());
-    out += ", \"model\": \"" + EscapeJson(model) + "\"";
-    out += ", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"";
-    out += EscapeJson(event.text);
-    out += "\"}, \"finish_reason\": null}]}\n\n";
-    return out;
+    return ChunkEnvelope(
+        request, model,
+        "{\"index\": 0, \"delta\": {\"content\": \"" + EscapeJson(event.text) +
+            "\"}, \"finish_reason\": null}");
 }
 
 std::string OaiApi::ChunkDone(RequestId request, const std::string& model) {
-    std::string out;
-    out += "data: {\"id\": " + IdField(request);
-    out += ", \"object\": \"chat.completion.chunk\"";
-    out += ", \"created\": " + std::to_string(UnixNow());
-    out += ", \"model\": \"" + EscapeJson(model) + "\"";
-    out += ", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\n";
-    out += "data: [DONE]\n\n";
-    return out;
+    return ChunkEnvelope(
+               request, model,
+               "{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}") +
+           "data: [DONE]\n\n";
 }
 
 std::string OaiApi::ModelsResponse(const std::string& model) {

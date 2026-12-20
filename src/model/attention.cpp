@@ -79,10 +79,8 @@ mx::array Attention::Forward(const mx::array& x, const mx::array& key_input,
                     qk_threshold_);
     v = mx::reshape(v, {b, rows, n_kv_, head_dim_});
     if (value_norm_) {
-        v = mx::astype(
-            mx::fast::rms_norm(mx::astype(v, mx::float32), std::nullopt,
-                               static_cast<float>(eps_)),
-            x.dtype());
+        v = mx::astype(fwd::RmsNormNoGamma(mx::astype(v, mx::float32), eps_),
+                       x.dtype());
     }
     mx::array r = fwd::L2Clip(mx::reshape(rp, {b, rows, n_heads_, d_rel_}),
                               rel_threshold_, &rel_scale);
