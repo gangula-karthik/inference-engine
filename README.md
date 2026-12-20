@@ -84,19 +84,19 @@ The terminal chat supports multi-turn conversations, `/new` to start over, `/sta
 
 ## Architecture
 
-![High-level architecture: CLI clients send requests to the input processor (chat template and tokenizer). The engine core (model executor, plus a scheduler with waiting and running queues and a KV cache manager) runs them. The output processor (detokenizer and telemetry) streams text and stats back.](image-1.png)
+![High-level architecture: CLI clients send requests to the input processor (chat template and tokenizer). The engine core (model executor, plus a scheduler with waiting and running queues and a KV cache manager) runs them. The output processor (detokenizer and telemetry) streams text and stats back.](docs/images/architecture.png)
 
 One engine core serves both front ends. `inkling chat` runs it in-process. `inkling serve` runs it on one worker thread behind cpp-httplib handlers: handlers submit requests and wait on a condition variable for the token events of the next step. The worker executes every generation step. A mutex serializes handler access to the engine with worker execution.
 
 ### Request lifecycle
 
-![Request lifecycle state diagram: a submitted request enters Waiting. Admission moves it to Prefilling. When the prompt finishes, it moves to Decoding. EOS or max_tokens moves it to Idle. Preempted requests return from Prefilling or Decoding to Waiting. An Idle session returns to Waiting on the next turn, or is evicted (LRU) to end its life.](request-lifecycle.png)
+![Request lifecycle state diagram: a submitted request enters Waiting. Admission moves it to Prefilling. When the prompt finishes, it moves to Decoding. EOS or max_tokens moves it to Idle. Preempted requests return from Prefilling or Decoding to Waiting. An Idle session returns to Waiting on the next turn, or is evicted (LRU) to end its life.](docs/images/request-lifecycle.png)
 
 For HTTP requests, the engine looks for the idle session with the longest reusable prefix. The CLI supplies a session ID. The engine prefills the uncached suffix when it can reuse a prefix, and processes the full prompt when no cache state matches. Admission needs a free slot (fewer than 8 requests running), prefill budget and enough KV blocks. When a prompt finishes, the cache records a checkpoint and the first token is sampled. Preemption releases a sequence's KV and requeues it at the front. An idle session keeps its KV until LRU eviction needs the blocks.
 
 ### One engine step
 
-![One engine step flowchart: evict LRU idle sessions until the head of the queue fits. Plan up to 8 running sequences first, with one shared budget of 128 prefill tokens. If free KV blocks run short, preempt the newest running sequence and requeue it at the front. Admit waiting requests in arrival order while slots, prefill budget and blocks remain. Reserve blocks and run one packed forward pass for the batch. For each sequence, advance prefill or sample a token, checkpoint KV at prompt end, and move to Idle on EOS or max_tokens. Emit token events and step telemetry.](engine-step.png)
+![One engine step flowchart: evict LRU idle sessions until the head of the queue fits. Plan up to 8 running sequences first, with one shared budget of 128 prefill tokens. If free KV blocks run short, preempt the newest running sequence and requeue it at the front. Admit waiting requests in arrival order while slots, prefill budget and blocks remain. Reserve blocks and run one packed forward pass for the batch. For each sequence, advance prefill or sample a token, checkpoint KV at prompt end, and move to Idle on EOS or max_tokens. Emit token events and step telemetry.](docs/images/engine-step.png)
 
 The scheduler plans running requests first and shares a budget of 128 prefill tokens across the batch. It evicts the least recently used idle sessions as needed for admission. If a running batch still needs more KV blocks, it preempts the newest running request.
 
@@ -123,7 +123,7 @@ Attention and short convolutions remain sequence-specific because each user main
 
 ### Design patterns and SOLID
 
-![Class diagram of the engine's main types and interfaces. Server and Repl use Engine, which exposes Submit(prompt, params, session), Poll(request), Step() and Snapshot(). Engine depends on IModel (implemented by InklingModel), ITokenizer (implemented by BpeTokenizer), ISampler through a SamplerFactory (implemented by GreedySampler and StochasticSampler), Scheduler and BlockPool. InklingModel uses CacheView, which exposes Append(visit, k, v), Offset(visit) and ConvState(visit, i) and is implemented by KVCache, which charges BlockPool.](class-diagram.png)
+![Class diagram of the engine's main types and interfaces. Server and Repl use Engine, which exposes Submit(prompt, params, session), Poll(request), Step() and Snapshot(). Engine depends on IModel (implemented by InklingModel), ITokenizer (implemented by BpeTokenizer), ISampler through a SamplerFactory (implemented by GreedySampler and StochasticSampler), Scheduler and BlockPool. InklingModel uses CacheView, which exposes Append(visit, k, v), Offset(visit) and ConvState(visit, i) and is implemented by KVCache, which charges BlockPool.](docs/images/class-diagram.png)
 
 | Principle | Where it shows | What it buys |
 |---|---|---|
@@ -177,7 +177,7 @@ The KV cache design is based on four hardware and model characteristics:
 
 Each user session maintains two KV stores, both accounted for by a single memory budget:
 
-![KV cache architecture diagram: an attention visit calls Append(visit, k, v), which returns the history plus a zero sink row. The per-session KV cache holds 40 sliding-window visits (a separate ring per visit, K and V of shape 1 x 8 x 2049 x 128 in bf16, 320 MiB fixed, reserving 160 blocks up front) and 8 global visits (one shared slab, K and V of shape 8 x 8 x (capacity + 1) x 128, growing in 64-token increments, 1 block per 64 tokens). Both are charged to one BlockPool of 6,144 blocks of 2 MiB, 12 GiB total.](kv-cache.png)
+![KV cache architecture diagram: an attention visit calls Append(visit, k, v), which returns the history plus a zero sink row. The per-session KV cache holds 40 sliding-window visits (a separate ring per visit, K and V of shape 1 x 8 x 2049 x 128 in bf16, 320 MiB fixed, reserving 160 blocks up front) and 8 global visits (one shared slab, K and V of shape 8 x 8 x (capacity + 1) x 128, growing in 64-token increments, 1 block per 64 tokens). Both are charged to one BlockPool of 6,144 blocks of 2 MiB, 12 GiB total.](docs/images/kv-cache.png)
 
 #### Key design decisions
 
