@@ -408,17 +408,7 @@ Overall, profiling helped identify and remove bottlenecks across the entire infe
 
 ### Telemetry
 
-The engine stamps each token event with `produced_at` when it samples the token, and the worker thread times every `Step()`. TTFT and ITL therefore measure generation itself. The first version timed tokens in the HTTP handler; under load, handlers drained several buffered tokens back to back, and ITL p50 read as 0.
-
-```mermaid
-flowchart LR
-    K["k6, loadgen/chat.js<br/>N virtual users"] -- "POST /v1/chat/completions" --> H["HTTP handlers"]
-    H -- "Submit, Poll" --> W["Engine worker thread<br/>Step()"]
-    W -- "token events + produced_at" --> H
-    W -- "step time" --> M[("Metrics<br/>lock-free atomics")]
-    H -- "TTFT, ITL, request time, tokens" --> M
-    M -- "GET /metrics" --> R["loadgen/run.py<br/>bucket deltas per level"]
-```
+The server collects these metrics in Prometheus format on `/metrics`:
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -433,9 +423,25 @@ flowchart LR
 
 Histograms use fixed log-spaced buckets from 1 ms to 200 s, so a scraper can compute quantiles for any window from the difference of two scrapes. In the CLI, `/stats` prints the last turn's token count and speed.
 
+The engine stamps each token event with `produced_at` when it samples the token, and the worker thread times every `Step()`. TTFT and ITL therefore measure generation itself. The first version timed tokens in the HTTP handler; under load, handlers drained several buffered tokens back to back, and ITL p50 read as 0.
+
+```mermaid
+flowchart LR
+    K["k6, loadgen/chat.js<br/>N virtual users"] -- "POST /v1/chat/completions" --> H["HTTP handlers"]
+    H -- "Submit, Poll" --> W["Engine worker thread<br/>Step()"]
+    W -- "token events + produced_at" --> H
+    W -- "step time" --> M[("Metrics<br/>lock-free atomics")]
+    H -- "TTFT, ITL, request time, tokens" --> M
+    M -- "GET /metrics" --> R["loadgen/run.py<br/>bucket deltas per level"]
+```
+
 ### Load testing
 
-The load generator answers two questions: how many concurrent chat users one MacBook can serve, and where their latency goes as more arrive. It has three parts: [`loadgen/chat.js`](loadgen/chat.js), a [k6](https://k6.io) script that plays the users; [`loadgen/run.py`](loadgen/run.py), a driver that sweeps concurrency levels with a fresh server per level; and a k6 host that runs k6 on the Mac or in a remote sandbox.
+The load generator answers two questions: how many concurrent chat users one MacBook can serve, and where their latency goes as more arrive. It has three parts:
+
+- **[`loadgen/chat.js`](loadgen/chat.js)** — a [k6](https://k6.io) script that plays the users: each virtual user sends chat completions back to back, with a new seeded prose prompt every request, and records request time, per-request tok/s and failures.
+- **[`loadgen/run.py`](loadgen/run.py)** — the driver: for each concurrency level it starts a fresh server, warms it up with one request, runs k6, then merges the `/metrics` deltas with k6's client-side summary into one JSON row per level.
+- **The k6 host** — k6 runs on the Mac by default, or with `--k6-host daytona` in a [Daytona](https://www.daytona.io) sandbox whose traffic reaches the server through a reverse SSH tunnel over Tailscale, so the load generator does not compete with the server for the Mac's CPU.
 
 #### Load generator design
 
@@ -461,47 +467,6 @@ sequenceDiagram
     Note over D: Level quantiles from the histogram deltas
 ```
 
-**Workload.** Each virtual user plays one chat user:
-
-| Choice | Value | Why |
-|---|---|---|
-| Arrival model | Closed loop: N virtual users (k6 `constant-vus`), each sending its next request as soon as the last one returns | A chat user waits for the reply before typing again, and the question is how many concurrent users fit, so concurrency is the knob |
-| Request | Non-streaming `POST /v1/chat/completions` | k6's built-in HTTP client buffers whole responses, and the engine stamps token times itself, so the client does not need the stream |
-| Prompt | A new single-turn conversation per request: seeded prose of 343–511 tokens (430 on average, chat template included), ending with "Summarize the observations above in one short paragraph." | No request can reuse another's KV, each prompt takes 3–4 prefill chunks, and seeding by level, user and iteration makes every run send the same prompts |
-| Output | `max_tokens = 128`; every request reached the cap | Every request generates the same number of tokens, so request times compare across levels, and a 60 s level still completes 15–36 requests |
-| Pacing | 60 s per level, then a 75 s cool-down | Enough requests for a p95 per level; the cool-down keeps heat from one level from slowing the next |
-
-`--prompt-tokens 300` is a target, not an exact size: the generator adds whole paragraphs until it passes the target in words, and the instruction and the chat template add the rest.
-
-**Measurement.** Each level is measured at both ends:
-
-| Source | Measures | How |
-|---|---|---|
-| k6, at the client | Request time, per-request tok/s (completion tokens ÷ request time), failures (status not 200, or no `usage`) | Custom k6 metrics, written to a JSON summary by `handleSummary` |
-| `/metrics`, in the server | TTFT, ITL and step-time quantiles; requests, failures and tokens; KV blocks and sessions | Scraped before and after the k6 run. The driver subtracts the cumulative bucket counts and interpolates quantiles inside a bucket, as Prometheus's `histogram_quantile` does |
-| macOS `footprint` | Server memory | Sampled every 5 s by a shell loop outside `run.py`; each level's peak is stored as `peak_footprint_gib` in the results JSON |
-
-Total throughput is the server's completion-token count for the level divided by the k6 run's wall time. `run.py` prints a table and writes one JSON row per level; server logs and raw k6 summaries go to `loadgen/logs/`.
-
-**Design decisions.**
-
-| Decision | Alternative | Why | Cost |
-|---|---|---|---|
-| k6 as the client | A Python asyncio client; wrk or vegeta | Scripted scenarios, built-in virtual-user executors, per-request timings and a JSON summary hook, in one static binary that also runs in a sandbox | A JavaScript file in a Python harness; no built-in streaming client |
-| Closed-loop virtual users | Open loop at a fixed arrival rate (k6 `constant-arrival-rate`) | Matches chat users who wait for each reply, and gives the throughput at a known concurrency | At most N requests are ever in flight, so the sweep cannot show a queue growing under overload |
-| TTFT and ITL from the server's histograms | A streaming client that times each SSE chunk | The engine stamps a token when it samples it, so handler buffering and the network cannot distort the numbers, and they agree across k6 hosts | Does not show the latency a streaming client sees, network included |
-| A fresh server per level | One server for the whole sweep | Each level starts with an empty KV pool and no idle sessions left over from the last level | 1–2 s of weight loading per level, from a warm page cache |
-| A warm-up request before the first scrape | Dropping the first seconds of each run | The first request after start-up ran about 0.3 s slower in a spot check (one-time set-up); scraping after it leaves that out of the level | One extra request per level |
-| Quantiles from histogram deltas | Per-request logs, or windowed statistics inside the server | The server knows nothing about load tests, and any scraper can compute any window from two scrapes | Precision is limited by the bucket edges |
-| One port per level | Reusing one port | The remote tunnel forwards every level's port once, at start-up, and a new server never collides with the previous one's socket | A port range: 8930–8934 for five levels |
-| A pluggable k6 host | k6 wired to the Mac | `run.py` sees one small interface (`target_host`, `check`, `run`, and a `with` block for set-up and clean-up), so `LocalK6` and `DaytonaK6` are interchangeable | A remote host adds a network round trip to client-side times |
-
-**What the sweep does not cover.**
-
-- **Overload.** Closed-loop users keep at most N requests in flight, so the queue never holds more than N − 8. An arrival-rate scenario would show where the queue starts to grow without bound.
-- **Streaming latency at the client.** TTFT as a streaming client sees it, network included.
-- **Multi-turn reuse under load.** Every request starts a new conversation; `scripts/bench_cache.py` measures reuse separately.
-
 #### Results on the Mac
 
 ```bash
@@ -512,44 +477,18 @@ python3 loadgen/plot.py                                                         
 ![Load sweep on the Mac, 1 to 12 concurrent users, no failed requests. Throughput: total rises from 31 to 61 tok/s while per-request speed falls from 31.8 to 6.0 tok/s. TTFT: p50 from 0.8 to 5.8 s, p95 from 1.8 to 18.6 s. ITL: p50 from 0.035 to 0.08 s; p95 and p99 rise to 0.41 and 0.48 s, above the 0.25 s p99 target from 2 users on. Memory: process footprint from 28 to 35 GiB against the 36 GiB budget; KV in use from 5.3 to 11.9 GiB.](loadgen/plots/concurrency-mac.png)
 
 - **Throughput saturates; nothing fails.** Total throughput climbs from 31 to 61 tok/s between 1 and 12 users while each request slows from 31.8 to 6.0 tok/s. No request failed, even at 12 users, where the 4 users above the 8-sequence cap wait in the queue (TTFT p95 18.6 s).
-- **The tail comes from the prefill mix, not decode.** ITL p50 stays at 0.035–0.080 s at every level, which is one token per steady packed step. The tail comes from steps that also carry a 128-token prefill chunk: at 8 users about 10% of token gaps land in the 0.2–0.5 s bucket, because each finished request admits a new prompt of about 430 tokens, which takes three or four chunks. About 18% of steps at 8 users carry a chunk.
-- **Idle sessions fill the KV pool by design.** A finished session keeps its KV for a possible next turn until LRU eviction needs the blocks: 2,694 blocks are in use after the 1-user level and 6,092 of 6,144 after the 12-user level.
-- **Memory peaks at the budget.** With the KV pool full, the server's footprint reached 35 GiB at 12 users, against the 36 GiB budget. In the last seconds of that level, with a VM and other apps open, macOS swapped out about 1 GB.
-- **The telemetry catches machine state.** An earlier sweep, run on battery with Low Power Mode on, was 2–5× slower at every level (6.4 tok/s in total at 1 user instead of 31). The whole step histogram shifted by the same factor, which pointed at the machine rather than the engine ([`loadgen/results-low-power.json`](loadgen/results-low-power.json)).
+- **The tail comes from the prefill mix, not decode.** ITL p50 stays at 0.035–0.080 s at every level, which is one token per steady packed step. The tail comes from steps that also carry a 128-token prefill chunk: at 8 users about 10% of token gaps land in the 0.2–0.5 s bucket, because each finished request admits a new prompt of about 430 tokens, which takes three or four chunks.
+- **Memory peaks at the budget.** A finished session keeps its KV for a possible next turn until LRU eviction, so the pool fills by design (6,092 of 6,144 blocks after the 12-user level); the server's footprint then reached 35 GiB, against the 36 GiB budget.
 
 #### Load from another machine
 
-With `--k6-host daytona`, `run.py` runs k6 in a [Daytona](https://www.daytona.io) sandbox instead of on the Mac. The load crosses a real network, and k6 stops competing with the server for the Mac's CPU. The Mac runs Tailscale with shields up, which blocks inbound connections, so the sandbox cannot connect to the server. Instead, the Mac connects out to the sandbox and forwards the sweep's ports back over that connection:
-
-```text
-k6 in the sandbox → 127.0.0.1:<port> → sshd → SSH connection opened by the Mac, over Tailscale → inkling serve on the Mac
-```
-
-| Step | What happens | Why |
-|---|---|---|
-| 1. Create | One sandbox per sweep: Debian slim with k6 v2.4.0, Tailscale and OpenSSH. Its lifecycle policy deletes it when the sweep's time budget runs out | No sandbox outlives the sweep, even if `run.py` is killed |
-| 2. Join | `tailscaled` joins the tailnet as an ephemeral node with userspace networking. Under Tailnet Lock, the Mac signs that one node key | No root or TUN device needed; the auth key stays unsigned, so it cannot admit other nodes |
-| 3. Tunnel | sshd listens on the sandbox's loopback and accepts one throwaway key; the Mac runs `ssh -R` for the sweep's ports only | The Mac accepts no inbound connections, and the server is never exposed to the internet |
-| 4. Run | For each level, a `/health` check through the tunnel, then k6 in the sandbox; the k6 summary is copied back | Same `results.json` format, plus `"k6_host": "daytona"` |
-| 5. Clean up | Close the tunnel, `tailscale logout`, delete the sandbox | Nothing is left on the tailnet or in the Daytona account |
-
-```bash
-python3 -m venv .venv && .venv/bin/pip install -r loadgen/requirements-remote.txt
-export DAYTONA_API_KEY=...   # from the Daytona dashboard
-export TS_AUTHKEY=...        # Tailscale admin console → Settings → Keys: ephemeral, pre-approved
-.venv/bin/python loadgen/run.py --binary build/inkling --k6-host daytona --levels 1 2 4 8 12 --duration 60s --cooldown 75 \
-  --out loadgen/results-daytona.json
-```
-
-Both secrets are read from the environment only; the Tailscale key reaches `tailscale up` as an environment variable, never in a command line.
-
-The same sweep from a sandbox in us-east, with the same binary and on AC power:
+To check that k6 on the same Mac was not skewing the numbers, the same sweep was repeated with k6 in a Daytona sandbox in us-east, on AC power and with the same binary. The Mac runs Tailscale with shields up, so it accepts no inbound connections; instead it connects out to the sandbox and reverse-forwards the sweep's ports, so k6 in the sandbox reaches the server at `127.0.0.1:<port>`.
 
 ![The sweep with k6 on the Mac and with k6 in the sandbox. Throughput: the two match within 1.3% at 4 to 12 users; from the sandbox it is 4.5% and 5.7% lower at 1 and 2 users. Request p50, sandbox minus Mac: 0.25 s and 0.29 s longer at 1 and 2 users, within 0.3 s either way at 4 to 12 users. ITL p99: the two match at 8 and 12 users.](loadgen/plots/concurrency-sandbox.png)
 
-- **Running k6 on the Mac did not skew the local sweep.** At 4–12 users, where the server is saturated, total throughput matches the local run within 1.3%. At 8 and 12 users, the server-side ITL and step quantiles also agree within 0.01 s. At 4 users they differ by up to 0.07 s (ITL p95: 0.17 s locally, 0.10 s here), because that p95 falls near the 0.1 s bucket edge, where interpolation turns a small shift in slow gaps into a large change.
-- **The network costs one round trip per request.** At 1–2 users, each request takes 0.25–0.29 s longer and total throughput is 5–6% lower. Requests are non-streaming and back to back, so each virtual user waits one round trip to us-east between requests, and the server has nothing else to do. The engine stamps TTFT and ITL itself, so those are unaffected.
-- **No failures through the tunnel, and no swapping.** All 129 requests completed. The footprint peaked at 34 GiB, and macOS swapped nothing; the local run swapped about 1 GB at the end of its 12-user level.
+- **Running k6 on the Mac did not skew the local sweep.** At 4–12 users, where the server is saturated, total throughput matches the local run within 1.3%, and the server-side ITL and step quantiles agree within 0.01 s at 8 and 12 users.
+- **The network costs one round trip per request.** At 1–2 users each request takes 0.25–0.29 s longer and total throughput is 5–6% lower; TTFT and ITL are unaffected, because the engine stamps them itself.
+- **No failures through the tunnel, and no swapping.** All 129 requests completed, and the footprint peaked at 34 GiB.
 
 ## Validation
 
