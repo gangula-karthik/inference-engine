@@ -2,7 +2,7 @@
 
 ## Overview
 
-This C++17 inference engine runs Inkling-2-Mini on a single Apple Silicon MacBook Pro and serves it through terminal chat and an OpenAI-compatible API. The project measures how much concurrent chat traffic one laptop can handle within its shared CPU and GPU memory budget.
+This project explores the design and implementation of a high-performance LLM inference engine on Apple Silicon, focusing on continuous batching, KV cache management, request scheduling, and memory-efficient execution. It uses concurrent workloads to evaluate throughput, latency, and resource utilization under constrained hardware.
 
 ### Contents
 
@@ -65,10 +65,10 @@ Each active request has one **sequence** in the scheduler. It tracks the prompt,
 | Memory | ≤ 36 GiB, no swap | Metal's recommended GPU working set on this machine is 37.4 GiB (`recommendedMaxWorkingSetSize`), and 36 GiB leaves slack for macOS. Budget: 15.5 GiB of packed text weights + 12 GiB of KV pool + 8.5 GiB for activations and the allocator cache. |
 | KV capacity | 9 users at 32K context | A 32K-token user holds 1.31 GiB of KV ([KV cache](#kv-cache-optimised-for-apple-silicon)), and only nine such caches fit in 12 GiB. |
 | Batch size | 8 sequences per step | One user below the 9 that fit, which leaves KV headroom for slab growth and preemption churn. |
-| Decode speed | ≥ 25 tok/s per user at 8 users | An 8-user step reads about 13 GB: the shared weights of 48 layer visits (0.9 GB), `lm_head` (0.26 GB), and the routed experts (11.9 GB). With independent, uniform routing, eight tokens touch an estimated `1 − (1 − 8/128)⁸ ≈ 40%` of the expert weights per layer (0.57–1.05 GB per layer before routing). At 546 GB/s that caps decode at 42 steps/s; 25 tok/s is 60% of this roofline. |
+| Decode speed | ≥ 25 tok/s per user at 8 users | An 8-user step reads about 13 GB: the shared weights of 48 layer visits (0.9 GB), `lm_head` (0.26 GB), and the routed experts (11.9 GB). With independent, uniform routing, eight tokens touch an estimated `1 − (1 − 8/128)⁸ ≈ 40%` of the expert weights per layer (0.57–1.05 GB per layer before routing). At 546 GB/s that caps decode at 42 steps/s. A target of 25 tok/s is 60% of this roofline. |
 | Tail latency | p99 ITL ≤ 250 ms while another user prefills | A step that carries a 128-token chunk delays every decode in it: 128 × 1.6 ms (9.6 GFLOP per token at ~6 TFLOPS) + 24 ms for the 8 decode rows at the bandwidth roofline (13 GB ÷ 546 GB/s) ≈ 229 ms. |
 | TTFT | ≤ 1 s for a 512-token turn on an idle server | Four 128-token chunks at ~1.6 ms per token ≈ 0.82 s. |
-| Correctness | Same top token as the reference; max \|Δlogit\| within the reference's own spread | The reference's fast and plain paths differ from each other by 0.56–0.95 on the golden prompts (bf16 rounding across 48 visits), so a tighter bound cannot be told apart from the reference's own noise. |
+| Correctness | Same top token as the reference and max \|Δlogit\| within the reference's own spread | The reference's fast and plain paths differ from each other by 0.56–0.95 on the golden prompts (bf16 rounding across 48 visits), so a tighter bound cannot be told apart from the reference's own noise. |
 | Batch parity | Same tokens at batch 1 and batch 8 | A user's output should not depend on who else is online. |
 
 ## Solution
@@ -98,19 +98,19 @@ The terminal chat supports multi-turn conversations, `/new` to start over, `/sta
 
 ## Architecture
 
-![High-level architecture: CLI clients send requests to the input processor (chat template and tokenizer); the engine core (model executor, plus a scheduler with waiting and running queues and a KV cache manager) runs them; the output processor (detokenizer and telemetry) streams text and stats back.](image-1.png)
+![High-level architecture: CLI clients send requests to the input processor (chat template and tokenizer). The engine core (model executor, plus a scheduler with waiting and running queues and a KV cache manager) runs them. The output processor (detokenizer and telemetry) streams text and stats back.](image-1.png)
 
 One engine core serves both front ends. `inkling chat` runs it in-process. `inkling serve` runs it on one worker thread behind cpp-httplib handlers: handlers submit requests and wait on a condition variable for the token events of the next step. The worker executes every generation step. A mutex serializes handler access to the engine with worker execution.
 
 ### Request lifecycle
 
-![Request lifecycle state diagram: a submitted request enters Waiting; admission moves it to Prefilling; when the prompt finishes it moves to Decoding; EOS or max_tokens moves it to Idle. Preempted requests return from Prefilling or Decoding to Waiting. An Idle session returns to Waiting on the next turn, or is evicted (LRU) to end its life.](request-lifecycle.png)
+![Request lifecycle state diagram: a submitted request enters Waiting. Admission moves it to Prefilling. When the prompt finishes, it moves to Decoding. EOS or max_tokens moves it to Idle. Preempted requests return from Prefilling or Decoding to Waiting. An Idle session returns to Waiting on the next turn, or is evicted (LRU) to end its life.](request-lifecycle.png)
 
 For HTTP requests, the engine looks for the idle session with the longest reusable prefix. The CLI supplies a session ID. The engine prefills the uncached suffix when it can reuse a prefix, and processes the full prompt when no cache state matches. Admission needs a free slot (fewer than 8 requests running), prefill budget and enough KV blocks. When a prompt finishes, the cache records a checkpoint and the first token is sampled. Preemption releases a sequence's KV and requeues it at the front. An idle session keeps its KV until LRU eviction needs the blocks.
 
 ### One engine step
 
-![One engine step flowchart: evict LRU idle sessions until the head of the queue fits; plan running sequences first, up to 8, with one shared budget of 128 prefill tokens; check for enough free KV blocks, preempting the newest running sequence and requeuing it at the front if not; admit waiting requests in arrival order while slots, prefill budget and blocks remain; reserve each sequence's blocks; run one packed forward pass for every sequence; per sequence, advance its prefill or sample a token, checkpoint KV at prompt end, and move to Idle on EOS or max_tokens; emit token events and step telemetry.](engine-step.png)
+![One engine step flowchart: evict LRU idle sessions until the head of the queue fits. Plan up to 8 running sequences first, with one shared budget of 128 prefill tokens. If free KV blocks run short, preempt the newest running sequence and requeue it at the front. Admit waiting requests in arrival order while slots, prefill budget and blocks remain. Reserve blocks and run one packed forward pass for the batch. For each sequence, advance prefill or sample a token, checkpoint KV at prompt end, and move to Idle on EOS or max_tokens. Emit token events and step telemetry.](engine-step.png)
 
 The scheduler plans running requests first and shares a budget of 128 prefill tokens across the batch. It evicts the least recently used idle sessions as needed for admission. If a running batch still needs more KV blocks, it preempts the newest running request.
 
@@ -126,37 +126,37 @@ Attention and short convolutions remain sequence-specific because each user main
 
 | Decision | Alternatives | Why | Cost |
 |---|---|---|---|
-| MLX as the tensor runtime | PyTorch MPS, raw Metal, NumPy | Native quantized matmuls (affine, nvfp4, mxfp8), `gather_qmm` for MoE, unified memory, lazy graphs with `compile` | Apple-only; no paged-attention kernel |
-| Keep the large weight matrices packed | Dequantize to bf16 at load | About 28% of the bytes per weight read compared with bf16; lower peak memory and faster single-user decode | Kernels must accept each quantization format |
+| MLX as the tensor runtime | PyTorch MPS, raw Metal, NumPy | Native quantized matmuls (affine, nvfp4, mxfp8), `gather_qmm` for MoE, unified memory, lazy graphs with `compile` | Apple-only and lacks a paged-attention kernel |
+| Keep the large weight matrices packed | Dequantize to bf16 at load | About 28% of the bytes per weight read compared with bf16, with lower peak memory and faster single-user decode | Kernels must accept each quantization format |
 | MoE through `gather_qmm` with sorted routes | Dequantize and matmul each routed expert | One fused kernel per projection reduces expert dispatches and copies | Must copy the reference's route sorting and nvfp4 scale exactly to match it |
 | Continuous batching with 128-token prefill chunks | Static batches, whole-prompt prefill | Long prompts can make progress between decode steps | A step with a chunk still delays everyone in it |
 | One packed forward pass per step | One forward pass per sequence | The batch reuses shared weights and reduces dispatch overhead | Different matmul shapes change rounding, so batch parity is not exact |
 | Contiguous per-user KV with a counting pool | Paged KV blocks with copy-on-write prefix sharing | No gather per attention visit on a stack without paged attention | Users cannot share a common prefix |
-| Whole-conversation prompts with prompt-end checkpoints | Server-side session ids, prefix hashing | Works with stateless OpenAI clients; rollback is bit-exact | Identical prefixes from different users still prefill separately |
-| Metal IO loader | mmap with no-copy buffers, `mx::load` | Weights are resident before the first request instead of faulting in during it | More code; mmap stays as a fallback |
+| Whole-conversation prompts with prompt-end checkpoints | Server-side session ids, prefix hashing | Works with stateless OpenAI clients and supports bit-exact rollback | Identical prefixes from different users still prefill separately |
+| Metal IO loader | mmap with no-copy buffers, `mx::load` | Weights are resident before the first request instead of faulting in during it | More code to maintain, including the mmap fallback |
 
 ### Design patterns and SOLID
 
-![Class diagram of the engine's main types and interfaces. Server and Repl use Engine, which exposes Submit(prompt, params, session), Poll(request), Step() and Snapshot(). Engine depends on IModel (implemented by InklingModel), ITokenizer (implemented by BpeTokenizer), ISampler through a SamplerFactory (implemented by GreedySampler and StochasticSampler), Scheduler and BlockPool. InklingModel uses CacheView, which exposes Append(visit, k, v), Offset(visit) and ConvState(visit, i) and is implemented by KVCache; KVCache charges BlockPool.](class-diagram.png)
+![Class diagram of the engine's main types and interfaces. Server and Repl use Engine, which exposes Submit(prompt, params, session), Poll(request), Step() and Snapshot(). Engine depends on IModel (implemented by InklingModel), ITokenizer (implemented by BpeTokenizer), ISampler through a SamplerFactory (implemented by GreedySampler and StochasticSampler), Scheduler and BlockPool. InklingModel uses CacheView, which exposes Append(visit, k, v), Offset(visit) and ConvState(visit, i) and is implemented by KVCache, which charges BlockPool.](class-diagram.png)
 
 | Principle | Where it shows | What it buys |
 |---|---|---|
-| Single responsibility | Weight loading is four units: `safetensors.cpp` parses headers, `metal_io_loader.cpp` moves bytes, `dequant.cpp` unpacks formats, `weights.cpp` indexes tensors by name and infers their quantization. `Scheduler` only plans, `Engine` executes, `BlockPool` only counts, `KVCache` only stores. | Each unit is testable alone; the scheduler and engine tests run on fakes in milliseconds. |
-| Open/closed | A new sampler implements `ISampler`; a new model implements `IModel`. | The runtime does not change for any of them. |
+| Single responsibility | Weight loading is four units: `safetensors.cpp` parses headers, `metal_io_loader.cpp` moves bytes, `dequant.cpp` unpacks formats, `weights.cpp` indexes tensors by name and infers their quantization. `Scheduler` only plans, `Engine` executes, `BlockPool` only counts, `KVCache` only stores. | Each unit is testable alone. The scheduler and engine tests run on fakes in milliseconds. |
+| Open/closed | A new sampler implements `ISampler` and a new model implements `IModel`. | The runtime does not change for any of them. |
 | Liskov substitution | `FakeModel`, `FakeSampler`, `FakeTokenizer` and `MockCache` replace the real classes in tests. | Most tests can run without loading the full checkpoint. |
 | Interface segregation | Attention sees `CacheView` (append, offset, conv state). Checkpoint, rollback and release exist only on `KVCache`, which only the engine uses. | Attention cannot touch the session lifecycle, and a cache mock needs three methods. |
 | Dependency inversion | `Engine` depends on `IModel`, `ITokenizer` and a `SamplerFactory`. `main.cpp` wires up the production implementations. | The model, tokenizer or sampler can change without touching the runtime. |
 
 | Pattern | Where | Why |
 |---|---|---|
-| Facade + pimpl | `Engine` exposes `Submit`, `Poll` and `Step`; `Engine::Impl` hides the scheduler, sessions and pool | The CLI and the server are thin front ends over one runtime |
-| Strategy + factory | `ISampler` with `GreedySampler` and `StochasticSampler`, built by `MakeSampler` and injected as `SamplerFactory`. In the load generator, `LocalK6` and `DaytonaK6` behind one k6-host interface | Per-request sampling; a deterministic `FakeSampler` in tests; the sweep runs unchanged wherever k6 runs |
-| Adapter | `OaiApi` maps token events to OpenAI JSON and SSE; `Repl` maps them to the terminal | One engine, two front ends |
-| Default method | `IModel::ForwardBatch` defaults to a loop over `Forward` | Test fakes implement one method; `InklingModel` overrides it with packed batching |
-| Monitor | The server's worker thread runs `Step()` under one mutex; handlers wait on condition variables for the next step | The engine stays single-threaded with no locks inside it |
-| RAII | `KVCache` returns its blocks in its destructor; shard buffers and the worker thread clean up on scope exit | Cache destruction and preemption return reserved KV blocks |
-| Lazy initialization | `Weights::Get()` dequantizes a tensor on first use and keeps the result; `Raw()` hands packed bytes to the fused kernels | Only the few tensors that need bf16 are ever expanded |
-| Process-wide instance | `SharedGpuStream()` | MLX command encoders are per thread; one shared stream lets the worker and handler threads build graphs on the same GPU queue |
+| Facade + pimpl | `Engine` exposes `Submit`, `Poll` and `Step`. `Engine::Impl` hides the scheduler, sessions and pool | The CLI and the server are thin front ends over one runtime |
+| Strategy + factory | `ISampler` with `GreedySampler` and `StochasticSampler`, built by `MakeSampler` and injected as `SamplerFactory`. In the load generator, `LocalK6` and `DaytonaK6` behind one k6-host interface | Supports per-request sampling, deterministic tests with `FakeSampler` and the same sweep on either k6 host |
+| Adapter | `OaiApi` maps token events to OpenAI JSON and SSE. `Repl` maps them to the terminal | One engine, two front ends |
+| Default method | `IModel::ForwardBatch` defaults to a loop over `Forward` | Test fakes implement one method. `InklingModel` overrides it with packed batching |
+| Monitor | The server's worker thread runs `Step()` under one mutex. Handlers wait on condition variables for the next step | The engine stays single-threaded with no locks inside it |
+| RAII | `KVCache` returns its blocks in its destructor. Shard buffers and the worker thread clean up on scope exit | Cache destruction and preemption return reserved KV blocks |
+| Lazy initialization | `Weights::Get()` dequantizes a tensor on first use and keeps the result. `Raw()` hands packed bytes to the fused kernels | Only the few tensors that need bf16 are ever expanded |
+| Process-wide instance | `SharedGpuStream()` | MLX command encoders are per thread. One shared stream lets the worker and handler threads build graphs on the same GPU queue |
 
 ## Implementation
 
@@ -268,7 +268,7 @@ The server collects these metrics in Prometheus format on `/metrics`:
 
 Histograms use fixed bucket boundaries from 1 ms to 200 s plus an overflow bucket. A scraper can estimate quantiles between two scrapes by subtracting their cumulative bucket counts. In the CLI, `/stats` prints the last turn's token count and speed.
 
-The engine stamps each token event with `produced_at` when it samples the token, and the worker thread times every `Step()`. TTFT and ITL therefore measure generation itself. The first version timed tokens in the HTTP handler; under load, handlers drained several buffered tokens back to back, and ITL p50 read as 0.
+The engine stamps each token event with `produced_at` when it samples the token, and the worker thread times every `Step()`. TTFT and ITL therefore measure generation itself. The first version timed tokens in the HTTP handler. Under load, handlers drained several buffered tokens back to back, and ITL p50 read as 0.
 
 ```mermaid
 flowchart LR
@@ -284,9 +284,9 @@ flowchart LR
 
 The load generator answers two questions: how many concurrent chat users one MacBook can serve, and where their latency goes as more arrive. It has three parts:
 
-- **[`loadgen/chat.js`](loadgen/chat.js)** — a [k6](https://k6.io) script that plays the users: each virtual user sends chat completions back to back, with a new seeded prose prompt every request, and records request time, per-request tok/s and failures.
-- **[`loadgen/run.py`](loadgen/run.py)** — the driver: for each concurrency level it starts a fresh server, warms it up with one request, runs k6, then merges the `/metrics` deltas with k6's client-side summary into one JSON row per level.
-- **The k6 host** — k6 runs on the Mac by default, or with `--k6-host daytona` in a [Daytona](https://www.daytona.io) sandbox whose traffic reaches the server through a reverse SSH tunnel over Tailscale, so the load generator does not compete with the server for the Mac's CPU.
+- **[`loadgen/chat.js`](loadgen/chat.js)** simulates users with [k6](https://k6.io). Each virtual user sends chat completions back to back with a new seeded prose prompt per request and records request time, per-request tok/s and failures.
+- **[`loadgen/run.py`](loadgen/run.py)** starts a fresh server at each concurrency level, warms it up with one request, runs k6, then merges the `/metrics` deltas with k6's client-side summary into one JSON row per level.
+- **The k6 host** runs k6 on the Mac by default. With `--k6-host daytona`, k6 runs in a [Daytona](https://www.daytona.io) sandbox whose traffic reaches the server through a reverse SSH tunnel over Tailscale, so the load generator does not compete with the server for the Mac's CPU.
 
 The sequence diagram follows one concurrency level of a sweep.
 
@@ -333,11 +333,11 @@ sequenceDiagram
 | Loader | Decode tokens with the mmap, per-tensor and coalesced loaders | Identical |
 | KV restructure | 64 decode steps, plus a 2,604-token greedy run of 40 tokens, before and after | Identical |
 | Sliding window in chunked prefill | 2,604-token prompt against the reference (`parity_probe`) | max \|Δlogit\| 1.04 → 0.64 once every query in a chunk saw a full window, as mlx-lm's `RotatingKVCache` provides |
-| MoE kernel | One nvfp4 expert projection against the reference's `ScaledQuantizedSwitchLinear` | max diff 0.0; the old dequantize path was off by 0.03 |
-| End-to-end logits | 23-token golden prompt and 2,604-token prompt against the reference's fast and plain paths | max \|Δlogit\| 0.57–0.74, mean ≤ 0.13, same top token; the two reference paths differ from each other by 0.56–0.95 |
-| Checkpoint rollback | Prefill 2,000 tokens, checkpoint, decode 40, roll back, prefill the rest; compare with the same chunking without the detour | Bit-identical, max \|Δlogit\| 0.0 |
+| MoE kernel | One nvfp4 expert projection against the reference's `ScaledQuantizedSwitchLinear` | Maximum difference was 0.0, compared with 0.03 on the old dequantization path |
+| End-to-end logits | 23-token golden prompt and 2,604-token prompt against the reference's fast and plain paths | max \|Δlogit\| 0.57–0.74, mean ≤ 0.13, same top token. The two reference paths differ from each other by 0.56–0.95 |
+| Checkpoint rollback | Prefill 2,000 tokens, checkpoint, decode 40, roll back, prefill the rest, then compare with the same chunking without the detour | Bit-identical, max \|Δlogit\| 0.0 |
 | Code cleanup | 64 decode steps with the binaries before and after | Identical tokens |
-| Batch parity | `batch_probe`: 8 sequences, 32 steps, both runs fed the same tokens | Not exact: max \|Δlogit\| usually 0.7–2.1, worst 5.6; same top token in 98.4% of sequence-steps |
+| Batch parity | `batch_probe`: 8 sequences, 32 steps, both runs fed the same tokens | Not exact: max \|Δlogit\| usually 0.7–2.1, worst 5.6. Same top token in 98.4% of sequence-steps |
 
 Batch parity is not exact because packing changes matmul shapes. MLX then picks different kernels (matrix-vector for one row, matrix-matrix for many) that accumulate in a different order, bf16 rounding compounds over 48 layer visits, and a near-tie in expert routing can flip a route. Exact parity would need batch-invariant kernels with a fixed reduction order.
 
@@ -345,10 +345,10 @@ Batch parity is not exact because packing changes matmul shapes. MLX then picks 
 
 | Tool | What it measures |
 |---|---|
-| `./build/engine_tests` | 126 test cases; the golden-logit tests run when the checkpoint is present |
+| `./build/engine_tests` | 126 test cases. The golden-logit tests run when the checkpoint is present |
 | `./build/memprobe [MODEL] [STEPS]` | Load time, memory, single-user prefill and decode |
 | `./build/batch_probe [MODEL] [BATCH] [STEPS] [PROMPT_LEN]` | Packed vs. one-at-a-time decode: speed and logit drift |
-| `./build/parity_probe MODEL IDS CHUNK OUT [SPLIT DECODE]` | Last-position logits for comparison with the reference; checkpoint rollback |
+| `./build/parity_probe MODEL IDS CHUNK OUT [SPLIT DECODE]` | Last-position logits for comparison with the reference and for checkpoint rollback checks |
 | `python3 scripts/bench_cache.py --port 8000` | Server TTFT and ITL, multi-turn reuse, four concurrent requests |
 | `python3 loadgen/run.py --binary build/inkling` | k6 concurrency sweep (`brew install k6`) |
 | `.venv/bin/python loadgen/run.py --binary build/inkling --k6-host daytona` | The same sweep with k6 in a Daytona sandbox ([remote sweep](#load-from-another-machine)) |
@@ -447,32 +447,32 @@ python3 loadgen/run.py --binary build/inkling --levels 1 2 4 8 12 --duration 60s
 python3 loadgen/plot.py                                                                           # redraws the charts
 ```
 
-![Load sweep on the Mac, 1 to 12 concurrent users, no failed requests. Throughput: total rises from 31 to 61 tok/s while per-request speed falls from 31.8 to 6.0 tok/s. TTFT: p50 from 0.8 to 5.8 s, p95 from 1.8 to 18.6 s. ITL: p50 from 0.035 to 0.08 s; p95 and p99 rise to 0.41 and 0.48 s, above the 0.25 s p99 target from 2 users on. Memory: measured process footprint from 28 GiB at 2 users to 35 GiB at 12 users against the 36 GiB budget; KV in use from 5.3 to 11.9 GiB.](loadgen/plots/concurrency-mac.png)
+![Load sweep on the Mac, 1 to 12 concurrent users, no failed requests. Throughput: total rises from 31 to 61 tok/s while per-request speed falls from 31.8 to 6.0 tok/s. TTFT: p50 from 0.8 to 5.8 s, p95 from 1.8 to 18.6 s. ITL: p50 from 0.035 to 0.08 s. The p95 and p99 rise to 0.41 and 0.48 s, above the 0.25 s p99 target from 2 users on. Memory: measured process footprint from 28 GiB at 2 users to 35 GiB at 12 users against the 36 GiB budget. KV usage rose from 5.3 to 11.9 GiB.](loadgen/plots/concurrency-mac.png)
 
 - **Throughput grows more slowly as concurrency rises.** Total throughput went from 31 to 61 tok/s between 1 and 12 users, while median per-request throughput fell from 31.8 to 6.0 tok/s. All 130 requests completed. At 12 users, requests above the eight-sequence cap queued and p95 TTFT reached 18.6 s.
 - **The tail comes from the prefill mix, not decode.** ITL p50 stays at 0.035–0.080 s at every level, which is one token per steady packed step. The tail comes from steps that also carry a 128-token prefill chunk: at 8 users about 10% of token gaps land in the 0.2–0.5 s bucket, because each finished request admits a new prompt of about 430 tokens, which takes three or four chunks.
-- **Memory approaches the budget.** A finished session keeps its KV for a possible next turn until LRU eviction, so the pool fills by design (6,092 of 6,144 blocks after the 12-user level); the server's footprint then reached 35 GiB, against the 36 GiB budget.
+- **Memory approaches the budget.** A finished session keeps its KV for a possible next turn until LRU eviction, so the pool fills by design (6,092 of 6,144 blocks after the 12-user level). The server's footprint then reached 35 GiB, against the 36 GiB budget.
 
 #### Load from another machine
 
 To check that k6 on the same Mac was not skewing the numbers, the same sweep was repeated with k6 in a Daytona sandbox in us-east, on AC power and with the same binary. With Tailscale shields up on the Mac, the sandbox reaches the server through a reverse SSH tunnel initiated by the Mac. k6 connects to `127.0.0.1:<port>` inside the sandbox.
 
-![The sweep with k6 on the Mac and with k6 in the sandbox. Throughput: the two match within 1.3% at 4 to 12 users; from the sandbox it is 4.5% and 5.7% lower at 1 and 2 users. Request p50, sandbox minus Mac: 0.25 s and 0.29 s longer at 1 and 2 users, within 0.3 s either way at 4 to 12 users. ITL p99: the two match at 8 and 12 users.](loadgen/plots/concurrency-sandbox.png)
+![The sweep with k6 on the Mac and with k6 in the sandbox. Throughput: the two match within 1.3% at 4 to 12 users. From the sandbox it is 4.5% and 5.7% lower at 1 and 2 users. Request p50, sandbox minus Mac: 0.25 s and 0.29 s longer at 1 and 2 users, within 0.3 s either way at 4 to 12 users. ITL p99: the two match at 8 and 12 users.](loadgen/plots/concurrency-sandbox.png)
 
 - **Running k6 on the Mac did not skew the local sweep.** At 4–12 users, where the server is saturated, total throughput matches the local run within 1.3%, and the server-side ITL and step quantiles agree within 0.01 s at 8 and 12 users.
-- **The network costs one round trip per request.** At 1–2 users each request takes 0.25–0.29 s longer and total throughput is 5–6% lower; Server-side TTFT and ITL exclude network transit.
+- **The network costs one round trip per request.** At 1–2 users each request takes 0.25–0.29 s longer and total throughput is 5–6% lower. Server-side TTFT and ITL exclude network transit.
 - **No failures through the tunnel, and no swapping.** All 129 requests completed, and the footprint peaked at 34 GiB.
 
 ### Results against the requirements
 
 | Requirement | Target | Measured | Status |
 |---|---|---|---|
-| Memory | ≤ 36 GiB, no swap | Footprint peaked at 34–35 GiB with 12 users and a full KV pool; one of the two sweeps swapped out ~1 GB at that peak, with other apps open | ❌ No-swap target missed in one sweep |
+| Memory | ≤ 36 GiB, no swap | Footprint peaked at 34–35 GiB with 12 users and a full KV pool. One of the two sweeps swapped out ~1 GB at that peak, with other apps open | ❌ No-swap target missed in one sweep |
 | KV capacity | 9 users at 32K context | 672 of 6,144 blocks per 32K-token user | ✅ Met |
-| Decode speed | ≥ 25 tok/s per user at 8 users | 12 tok/s in steady packed decode; 7 tok/s under k6 load with prefill mixed in | ❌ Not met |
+| Decode speed | ≥ 25 tok/s per user at 8 users | 12 tok/s in steady packed decode and 7 tok/s under k6 load with prefill mixed in | ❌ Not met |
 | Tail latency | p99 ITL ≤ 250 ms while another user prefills | p99 ≈ 0.47 s at 8 users (p50 0.08 s) | ❌ Not met |
 | TTFT | ≤ 1 s for a 512-token turn, idle server | ≈ 0.96 s, interpolated from 0.65 s at 310 tokens and 1.95 s at 1,151 | Estimated to meet target |
-| Correctness | Same top token; max \|Δlogit\| within the reference's spread | Same top token; 0.57–0.74 against the reference's 0.56–0.95 | ✅ Met |
+| Correctness | Same top token and max \|Δlogit\| within the reference's spread | Same top token with a maximum logit difference of 0.57–0.74 against the reference's 0.56–0.95 | ✅ Met |
 | Batch parity | Same tokens at batch 1 and batch 8 | Same top token in 98.4% of sequence-steps | ❌ Not met |
 
 ## Limitations
@@ -491,7 +491,7 @@ To check that k6 on the same Mac was not skewing the numbers, the same sweep was
 4. **Finer histogram buckets around 0.25 s,** to narrow the range over which tail quantiles are interpolated.
 5. **Batch-invariant kernels** for exact batch parity.
 6. **Cross-user prefix sharing.** This needs a paged-attention Metal kernel that reads shared blocks in place.
-7. **Speculative decoding.** The model's config defines a 3-layer multi-token-prediction (MTP) head, but this 4-bit conversion ships none of its weights. Using it would need those weights, a draft stack, acceptance sampling and KV rollback for rejected drafts; the checkpoint machinery is a start.
+7. **Speculative decoding.** The model's config defines a 3-layer multi-token-prediction (MTP) head, but this 4-bit conversion ships none of its weights. Using it would need those weights, a draft stack, acceptance sampling and KV rollback for rejected drafts. The existing checkpoints provide a starting point.
 8. **A fuller load model.** An open-loop scenario (k6 `constant-arrival-rate`) to find where the queue grows without bound, a streaming client for client-side TTFT, multi-turn virtual users to exercise KV reuse under load, and a mix of prompt lengths.
 
 ## Getting Started
@@ -533,5 +533,5 @@ Both modes read the model from `models/Inkling-2-Mini-MLX-4bit` unless `--model 
 - [`internet-projects/inkling2-mlx`](https://github.com/internet-projects/inkling2-mlx): the Python reference implementation used for the parity checks.
 - [mlx-lm](https://github.com/ml-explore/mlx-lm): `RotatingKVCache`, whose sliding-window semantics the rings match.
 - [`lmstudio-community/Inkling-2-Mini-MLX-4bit`](https://huggingface.co/lmstudio-community/Inkling-2-Mini-MLX-4bit): the checkpoint.
-- [vLLM](https://github.com/vllm-project/vllm) and [Efficient Memory Management for LLM Serving with PagedAttention](https://arxiv.org/abs/2309.06180): studied for the scheduler, continuous batching and the block-pool idea; no code taken.
+- [vLLM](https://github.com/vllm-project/vllm) and [Efficient Memory Management for LLM Serving with PagedAttention](https://arxiv.org/abs/2309.06180): references for the scheduler, continuous batching and the block-pool design. The engine uses its own implementation.
 - [cpp-httplib](https://github.com/yhirose/cpp-httplib), [simdjson](https://github.com/simdjson/simdjson), [doctest](https://github.com/doctest/doctest), [k6](https://k6.io).
