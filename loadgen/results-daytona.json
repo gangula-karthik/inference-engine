@@ -1,0 +1,212 @@
+[
+  {
+    "vus": 1,
+    "wall_seconds": 64.8,
+    "requests": 15,
+    "failed": 0,
+    "completion_tokens": 1920,
+    "total_tokens_per_second": 29.6,
+    "client_request_seconds": {
+      "avg": 4.253620986466666,
+      "p50": 4.276536348,
+      "p95": 4.5254562897,
+      "max": 4.567698517
+    },
+    "client_tokens_per_second": {
+      "avg": 30.133670562538985,
+      "p50": 29.930763960386198,
+      "p95": 31.74992994445358,
+      "max": 31.78283233243189
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 0.75,
+      "p95": 0.975,
+      "p99": 0.995
+    },
+    "server_itl_seconds": {
+      "p50": 0.0350078781512605,
+      "p95": 0.04851496848739496,
+      "p99": 0.0497155987394958
+    },
+    "server_step_seconds": {
+      "p50": 0.03544117647058823,
+      "p95": 0.04933823529411765,
+      "p99": 0.3748936170212772
+    },
+    "steps": 1960,
+    "kv_blocks_used": 2694,
+    "kv_blocks_free": 3450,
+    "sessions": 16,
+    "k6_host": "daytona",
+    "peak_footprint_gib": 26
+  },
+  {
+    "vus": 2,
+    "wall_seconds": 64.3,
+    "requests": 20,
+    "failed": 0,
+    "completion_tokens": 2560,
+    "total_tokens_per_second": 39.8,
+    "client_request_seconds": {
+      "avg": 6.326217218900001,
+      "p50": 6.3262190415,
+      "p95": 6.6583790779,
+      "max": 6.671408649
+    },
+    "client_tokens_per_second": {
+      "avg": 20.266698606388992,
+      "p50": 20.23582423671658,
+      "p95": 21.70576686477959,
+      "max": 21.8664008051258
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 1.0909090909090908,
+      "p95": 1.9090909090909092,
+      "p99": 1.981818181818182
+    },
+    "server_itl_seconds": {
+      "p50": 0.03525830997196636,
+      "p95": 0.048990788946736086,
+      "p99": 0.2459999999999991
+    },
+    "server_step_seconds": {
+      "p50": 0.03590118577075099,
+      "p95": 0.20419117647058846,
+      "p99": 0.4408382352941173
+    },
+    "steps": 1341,
+    "kv_blocks_used": 3542,
+    "kv_blocks_free": 2602,
+    "sessions": 21,
+    "k6_host": "daytona",
+    "peak_footprint_gib": 27
+  },
+  {
+    "vus": 4,
+    "wall_seconds": 69.9,
+    "requests": 28,
+    "failed": 0,
+    "completion_tokens": 3584,
+    "total_tokens_per_second": 51.3,
+    "client_request_seconds": {
+      "avg": 9.774046584714286,
+      "p50": 9.744862581,
+      "p95": 10.1974364956,
+      "max": 10.199680667
+    },
+    "client_tokens_per_second": {
+      "avg": 13.103598827128767,
+      "p50": 13.135134492814414,
+      "p95": 13.499259417964275,
+      "max": 13.576098440117544
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 1.6,
+      "p95": 4.579999999999999,
+      "p99": 4.9159999999999995
+    },
+    "server_itl_seconds": {
+      "p50": 0.07503056234718827,
+      "p95": 0.09948349633251834,
+      "p99": 0.4191818181818183
+    },
+    "server_step_seconds": {
+      "p50": 0.0757640586797066,
+      "p95": 0.3394021739130435,
+      "p99": 0.4678804347826086
+    },
+    "steps": 985,
+    "kv_blocks_used": 4892,
+    "kv_blocks_free": 1252,
+    "sessions": 29,
+    "k6_host": "daytona",
+    "peak_footprint_gib": 31
+  },
+  {
+    "vus": 8,
+    "wall_seconds": 73.3,
+    "requests": 32,
+    "failed": 0,
+    "completion_tokens": 4096,
+    "total_tokens_per_second": 55.9,
+    "client_request_seconds": {
+      "avg": 18.071259227093748,
+      "p50": 17.5937496915,
+      "p95": 20.81288631535,
+      "max": 20.812983144
+    },
+    "client_tokens_per_second": {
+      "avg": 7.140198969877427,
+      "p50": 7.275321503067033,
+      "p95": 7.861307834619088,
+      "max": 7.862017604023707
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 3.263157894736842,
+      "p95": 8.399999999999999,
+      "p99": 9.68
+    },
+    "server_itl_seconds": {
+      "p50": 0.07709605774569683,
+      "p95": 0.3374399999999998,
+      "p99": 0.4674880000000001
+    },
+    "server_step_seconds": {
+      "p50": 0.07864025695931479,
+      "p95": 0.413785046728972,
+      "p99": 0.48275700934579446
+    },
+    "steps": 615,
+    "kv_blocks_used": 5568,
+    "kv_blocks_free": 576,
+    "sessions": 33,
+    "k6_host": "daytona",
+    "peak_footprint_gib": 33
+  },
+  {
+    "vus": 12,
+    "wall_seconds": 70.4,
+    "requests": 34,
+    "failed": 0,
+    "completion_tokens": 4352,
+    "total_tokens_per_second": 61.8,
+    "client_request_seconds": {
+      "avg": 22.593475278617646,
+      "p50": 21.0469882975,
+      "p95": 39.18725073395,
+      "max": 40.642395699
+    },
+    "client_tokens_per_second": {
+      "avg": 6.614222426448883,
+      "p50": 6.082053187839339,
+      "p95": 13.41096463099159,
+      "max": 13.450370657580619
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 3.8,
+      "p95": 17.874999999999996,
+      "p99": 19.574999999999996
+    },
+    "server_itl_seconds": {
+      "p50": 0.07807692307692309,
+      "p95": 0.40050691244239606,
+      "p99": 0.4801013824884791
+    },
+    "server_step_seconds": {
+      "p50": 0.07650727650727651,
+      "p95": 0.40973913043478255,
+      "p99": 0.48194782608695663
+    },
+    "steps": 692,
+    "kv_blocks_used": 5913,
+    "kv_blocks_free": 231,
+    "sessions": 35,
+    "k6_host": "daytona",
+    "peak_footprint_gib": 34
+  }
+]

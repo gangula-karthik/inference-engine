@@ -8,12 +8,18 @@ server's Prometheus histograms give per-level TTFT/ITL quantiles (bucket
 deltas exclude the warmup request); k6 gives client-side request latency
 and per-request throughput.
 
+k6 runs on this machine by default. With --k6-host daytona it runs in a
+Daytona sandbox whose load is tunnelled back to this machine over Tailscale
+(see daytona_k6.py), so the load comes from another computer.
+
 Usage:
     python3 loadgen/run.py                          # levels 1 2 4 8
     python3 loadgen/run.py --levels 1 2 4 8 12 16 --duration 90s
+    .venv/bin/python loadgen/run.py --k6-host daytona   # needs DAYTONA_API_KEY, TS_AUTHKEY
     python3 loadgen/run.py --help
 
-Requires k6 (brew install k6). Stdlib only otherwise.
+Local runs need k6 (brew install k6) and the stdlib only; the Daytona mode
+also needs loadgen/requirements-remote.txt.
 """
 
 import argparse
@@ -111,7 +117,41 @@ def counter(metrics, name):
     return metrics.get(name, 0.0)
 
 
-def run_level(args, level, port, k6, log_dir):
+def seconds(duration):
+    """A k6 duration such as "90s", "2m" or "1h", in seconds."""
+    units = {"s": 1, "m": 60, "h": 3600}
+    if duration[-1] in units:
+        return float(duration[:-1]) * units[duration[-1]]
+    return float(duration)
+
+
+class LocalK6:
+    """Runs k6 on this machine (the default k6 host)."""
+
+    name = "this machine"
+    target_host = "127.0.0.1"
+
+    def __init__(self, k6, script):
+        self.k6 = k6
+        self.script = script
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def check(self, port):
+        return True, ""
+
+    def run(self, k6_env, summary_path, timeout):
+        env = dict(os.environ, SUMMARY_FILE=summary_path, **k6_env)
+        proc = subprocess.run([self.k6, "run", "--quiet", self.script],
+                              env=env, cwd=ROOT, timeout=timeout)
+        return proc.returncode
+
+
+def run_level(args, level, port, runner, log_dir):
     print("== level %d VUs (port %d): starting server" % (level, port), flush=True)
     log_path = os.path.join(log_dir, "server_%dvu.log" % level)
     log = open(log_path, "w")
@@ -120,27 +160,33 @@ def run_level(args, level, port, k6, log_dir):
         stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
     try:
         wait_ready(port)
+        ok, detail = runner.check(port)
+        if not ok:
+            raise SystemExit("k6 host cannot reach the server on port %d: %s" % (port, detail))
         chat(port, "Warm up: reply with the single word ready.", 8)
         before = parse_metrics(get("http://127.0.0.1:%d/metrics" % port))
 
-        env = dict(os.environ,
-                   BASE_URL="http://127.0.0.1:%d" % port,
-                   VUS=str(level), DURATION=args.duration,
-                   PROMPT_TOKENS=str(args.prompt_tokens),
-                   MAX_TOKENS=str(args.max_tokens),
-                   SEED=str(1000 + level),
-                   SUMMARY_FILE=os.path.join(log_dir, "k6_%dvu.json" % level))
-        print("   running k6 (%s VUs, %s)" % (level, args.duration), flush=True)
+        k6_env = {
+            "BASE_URL": "http://%s:%d" % (runner.target_host, port),
+            "VUS": str(level), "DURATION": args.duration,
+            "PROMPT_TOKENS": str(args.prompt_tokens),
+            "MAX_TOKENS": str(args.max_tokens),
+            "SEED": str(1000 + level),
+        }
+        summary_path = os.path.join(log_dir, "k6_%dvu.json" % level)
+        if os.path.exists(summary_path):  # never read a previous run's summary
+            os.remove(summary_path)
+        print("   running k6 on %s (%s VUs, %s)" % (runner.name, level, args.duration), flush=True)
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [k6, "run", "--quiet", os.path.join(ROOT, "loadgen", "chat.js")],
-            env=env, cwd=ROOT)
+        code = runner.run(k6_env, summary_path, timeout=seconds(args.duration) + 900)
         wall = time.monotonic() - t0
-        if proc.returncode != 0:
-            print("   WARNING: k6 exited %d" % proc.returncode, flush=True)
+        if code != 0:
+            print("   WARNING: k6 exited %d" % code, flush=True)
 
         after = parse_metrics(get("http://127.0.0.1:%d/metrics" % port))
-        return summarize(level, wall, before, after, env["SUMMARY_FILE"])
+        row = summarize(level, wall, before, after, summary_path)
+        row["k6_host"] = args.k6_host
+        return row
     finally:
         server.send_signal(signal.SIGTERM)
         try:
@@ -229,24 +275,36 @@ def main():
     ap.add_argument("--binary", default=os.path.join(ROOT, "build-int", "inkling"))
     ap.add_argument("--model", default=os.path.join(ROOT, "models", "Inkling-2-Mini-MLX-4bit"))
     ap.add_argument("--out", default=os.path.join(ROOT, "loadgen", "results.json"))
+    ap.add_argument("--k6-host", choices=["local", "daytona"], default="local",
+                    help="where k6 runs: this machine, or a Daytona sandbox whose load is "
+                         "tunnelled back over Tailscale (needs DAYTONA_API_KEY and TS_AUTHKEY)")
     args = ap.parse_args()
 
-    k6 = shutil.which("k6")
-    if not k6:
-        raise SystemExit("k6 not found; install it with: brew install k6")
     if not os.path.exists(args.binary):
         raise SystemExit("server binary not found: %s" % args.binary)
+    script = os.path.join(ROOT, "loadgen", "chat.js")
+    if args.k6_host == "daytona":
+        from daytona_k6 import DaytonaK6
+        ports = [args.port + i for i in range(len(args.levels))]
+        budget = len(args.levels) * (seconds(args.duration) + args.cooldown + 600) + 900
+        runner = DaytonaK6(script, ports, lifetime_seconds=int(budget))
+    else:
+        k6 = shutil.which("k6")
+        if not k6:
+            raise SystemExit("k6 not found; install it with: brew install k6")
+        runner = LocalK6(k6, script)
 
     log_dir = os.path.join(ROOT, "loadgen", "logs")
     os.makedirs(log_dir, exist_ok=True)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
 
     rows = []
-    for i, level in enumerate(args.levels):
-        if i and args.cooldown > 0:
-            print("   cooling down %.0fs" % args.cooldown, flush=True)
-            time.sleep(args.cooldown)
-        rows.append(run_level(args, level, args.port + i, k6, log_dir))
+    with runner:
+        for i, level in enumerate(args.levels):
+            if i and args.cooldown > 0:
+                print("   cooling down %.0fs" % args.cooldown, flush=True)
+                time.sleep(args.cooldown)
+            rows.append(run_level(args, level, args.port + i, runner, log_dir))
 
     print_table(rows)
     with open(args.out, "w") as f:

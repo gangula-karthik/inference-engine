@@ -1,0 +1,202 @@
+[
+  {
+    "vus": 1,
+    "wall_seconds": 79.9,
+    "requests": 4,
+    "failed": 0,
+    "completion_tokens": 512,
+    "total_tokens_per_second": 6.4,
+    "client_request_seconds": {
+      "avg": 19.889435,
+      "p50": 23.220692999999997,
+      "p95": 26.5344079,
+      "max": 26.790757000000003
+    },
+    "client_tokens_per_second": {
+      "avg": 9.02723401322365,
+      "p50": 5.547962327982935,
+      "p95": 18.098849838996927,
+      "max": 20.23524419908508
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 6.666666666666666,
+      "p95": 9.666666666666666,
+      "p99": 9.933333333333334
+    },
+    "server_itl_seconds": {
+      "p50": 0.12599388379204893,
+      "p95": 0.1959021406727829,
+      "p99": 0.37300000000000044
+    },
+    "server_step_seconds": {
+      "p50": 0.12782874617737003,
+      "p95": 0.19966360856269114,
+      "p99": 2.762857142857131
+    },
+    "steps": 522,
+    "kv_blocks_used": 835,
+    "kv_blocks_free": 5309,
+    "sessions": 5
+  },
+  {
+    "vus": 2,
+    "wall_seconds": 67.6,
+    "requests": 8,
+    "failed": 0,
+    "completion_tokens": 1024,
+    "total_tokens_per_second": 15.2,
+    "client_request_seconds": {
+      "avg": 16.7709235,
+      "p50": 16.50305,
+      "p95": 18.832312849999997,
+      "max": 19.145832
+    },
+    "client_tokens_per_second": {
+      "avg": 7.692966641649445,
+      "p50": 7.756965705301832,
+      "p95": 8.603720823538652,
+      "max": 8.648482691278087
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 3.5,
+      "p95": 7.999999999999998,
+      "p99": 9.6
+    },
+    "server_itl_seconds": {
+      "p50": 0.08281653746770026,
+      "p95": 0.18690909090909089,
+      "p99": 0.7011764705882362
+    },
+    "server_step_seconds": {
+      "p50": 0.08394670050761421,
+      "p95": 0.455,
+      "p99": 0.9302083333333329
+    },
+    "steps": 535,
+    "kv_blocks_used": 1512,
+    "kv_blocks_free": 4632,
+    "sessions": 9
+  },
+  {
+    "vus": 4,
+    "wall_seconds": 69.0,
+    "requests": 12,
+    "failed": 0,
+    "completion_tokens": 1536,
+    "total_tokens_per_second": 22.2,
+    "client_request_seconds": {
+      "avg": 22.90509225,
+      "p50": 22.590876,
+      "p95": 27.16329365,
+      "max": 28.065809
+    },
+    "client_tokens_per_second": {
+      "avg": 5.646853426409557,
+      "p50": 5.6665681325099655,
+      "p95": 6.471383967475658,
+      "max": 6.9013172026545915
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 3.875,
+      "p95": 8.999999999999996,
+      "p99": 9.799999999999997
+    },
+    "server_itl_seconds": {
+      "p50": 0.1445616883116883,
+      "p95": 0.3049999999999983,
+      "p99": 0.8982857142857142
+    },
+    "server_step_seconds": {
+      "p50": 0.1470873786407767,
+      "p95": 0.7364285714285708,
+      "p99": 0.9701428571428568
+    },
+    "steps": 409,
+    "kv_blocks_used": 2187,
+    "kv_blocks_free": 3957,
+    "sessions": 13
+  },
+  {
+    "vus": 8,
+    "wall_seconds": 80.0,
+    "requests": 16,
+    "failed": 0,
+    "completion_tokens": 2048,
+    "total_tokens_per_second": 25.6,
+    "client_request_seconds": {
+      "avg": 39.5881125,
+      "p50": 39.309165500000006,
+      "p95": 47.236482,
+      "max": 49.035489
+    },
+    "client_tokens_per_second": {
+      "avg": 3.2801573345449953,
+      "p50": 3.26054022650305,
+      "p95": 3.954810287883537,
+      "max": 4.182834848347401
+    },
+    "chat_failures": 0,
+    "server_ttft_seconds": {
+      "p50": 6.666666666666666,
+      "p95": 18.0,
+      "p99": 19.6
+    },
+    "server_itl_seconds": {
+      "p50": 0.20266497461928934,
+      "p95": 0.7838297872340423,
+      "p99": 0.9567659574468086
+    },
+    "server_step_seconds": {
+      "p50": 0.22121212121212122,
+      "p95": 0.8632075471698113,
+      "p99": 0.9726415094339624
+    },
+    "steps": 290,
+    "kv_blocks_used": 2864,
+    "kv_blocks_free": 3280,
+    "sessions": 17
+  },
+  {
+    "vus": 12,
+    "wall_seconds": 90.3,
+    "requests": 8,
+    "failed": 0,
+    "completion_tokens": 1024,
+    "total_tokens_per_second": 11.3,
+    "client_request_seconds": {
+      "avg": 52.486727125,
+      "p50": 52.142597499999994,
+      "p95": 60.2197632,
+      "max": 61.007581
+    },
+    "client_tokens_per_second": {
+      "avg": 2.466746868649221,
+      "p50": 2.456861773134818,
+      "p95": 2.841692565243219,
+      "max": 2.901274019687275
+    },
+    "chat_failures": 0.2,
+    "server_ttft_seconds": {
+      "p50": 16.25,
+      "p95": 59.999999999999964,
+      "p99": 92.0
+    },
+    "server_itl_seconds": {
+      "p50": 0.36314016172506736,
+      "p95": 0.8383636363636362,
+      "p99": 0.9778545454545453
+    },
+    "server_step_seconds": {
+      "p50": 0.37792553191489364,
+      "p95": 0.8937499999999998,
+      "p99": 0.9941346153846152
+    },
+    "steps": 261,
+    "kv_blocks_used": 3197,
+    "kv_blocks_free": 2947,
+    "sessions": 20
+  }
+]

@@ -1,0 +1,2 @@
+# Only for `loadgen/run.py --k6-host daytona`; local sweeps need the stdlib only.
+daytona==2.0.0a13
