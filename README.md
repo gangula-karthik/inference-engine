@@ -303,15 +303,15 @@ The first loader mmap'd each shard and wrapped tensors in no-copy Metal buffers.
 3. **Read only what is used.** Each shard's tensors are grouped into runs that split at gaps over 16 MiB, so the unused vision tower (0.64 GB inside the last shard) is never read.
 4. **Port first.** The HTTP port binds before the weights load: `/health` reports `loading` and `/v1/*` return 503, so clients wait on a status instead of retrying a refused connection.
 
-| | mmap | Metal IO, per tensor | Metal IO, coalesced | + runs, no vision tower |
-|---|---|---|---|---|
-| Weight load, cold cache | 7.49 s | 2.72 s | 2.27 s | not re-measured |
-| Weight load, warm cache | 1.13 s ¹ | 1.65–1.95 s | 1.37–1.73 s | 0.57–1.62 s |
-| Start-up to first token, warm | 12.0 s | 9.5 s | 7.8 s | 0.9–2.1 s ² |
-| Resident weights | 17.3 GB | 17.3 GB | 17.3 GB | 16.7 GB |
-| Port answers after | full load | 2.66 s | 0.02 s | 0.02 s |
+| | mmap | Metal IO, per tensor | Metal IO, coalesced |
+|---|---|---|---|
+| Weight load, cold cache | 7.49 s | 2.72 s | 2.27 s |
+| Weight load, warm cache | 1.13 s ¹ | 1.65–1.95 s | 1.37–1.73 s |
+| Start-up to first token, warm | 12.0 s | 9.5 s | 7.8 s |
+| Resident weights | 17.3 GB | 17.3 GB | 17.3 GB |
+| Port answers after | full load | 2.66 s | 0.02 s |
 
-<sub>¹ No bytes moved; the cost reappeared as page faults in the first forward pass. ² Also includes the later compute optimizations. Cold means the page cache was evicted first.</sub>
+<sub>¹ No bytes moved; the cost reappeared as page faults in the first forward pass. Cold means the page cache was evicted first.</sub>
 
 A cold load now runs at the SSD's sequential speed (2.27 s for 17.3 GB, about 7.6 GB/s), so faster I/O code cannot shorten it; only reading fewer bytes can. Coalescing also lifted decode from 0.9 to 1.1 tok/s at the time, because 1,627 small allocations became 4 page-aligned ones.
 
