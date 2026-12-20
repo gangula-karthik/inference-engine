@@ -981,108 +981,113 @@ std::string MiniConfigJson() {
       "\"loop_config\":{\"core_start\":1,\"core_end\":3,\"num_passes\":2}");
 }
 
-// Writes a full oMLX-layout mini checkpoint into dir. Layer 0/2 are sliding
-// (in_proj path), 1/3 global (q_proj + static/dynamic conv path); layers 1/2
-// are looped core layers carrying controllers and message queries.
+// Writes a mini checkpoint in the layout of the real one. Layers 0/2 are
+// sliding, 1/3 global (static + dynamic conv path); layers 1/2 are looped
+// core layers with controllers, and their message queries are stacked.
 void WriteMiniModel(const std::string& dir) {
   WriteFileText(dir + "/config.json", MiniConfigJson());
 
   std::vector<std::pair<std::string, RawTensor>> tensors;
-  auto add = [&tensors](const std::string& name, const char* dtype,
-                        std::vector<size_t> shape,
-                        const std::vector<uint8_t>& data) {
-    tensors.push_back({name, RawTensor{dtype, std::move(shape), data}});
+  auto bf16 = [&tensors](const std::string& name, std::vector<size_t> shape,
+                         const std::vector<float>& v) {
+    tensors.push_back({name, RawTensor{"BF16", std::move(shape), BF16(v)}});
   };
-  auto bf16 = [&add](const std::string& name, std::vector<size_t> shape,
-                     const std::vector<float>& v) {
-    add(name, "BF16", std::move(shape), BF16(v));
+  auto f32 = [&tensors](const std::string& name, std::vector<size_t> shape,
+                        const std::vector<float>& v) {
+    tensors.push_back({name, RawTensor{"F32", std::move(shape), F32(v)}});
   };
-  auto f32 = [&add](const std::string& name, std::vector<size_t> shape,
-                    const std::vector<float>& v) {
-    add(name, "F32", std::move(shape), F32(v));
+  // Consecutive row blocks of one [rows, H] series, one projection each.
+  auto bf16_rows = [&bf16](const std::string& prefix, const std::vector<float>& v,
+                           const std::vector<std::pair<std::string, size_t>>& parts) {
+    size_t row = 0;
+    for (const auto& [name, rows] : parts) {
+      bf16(prefix + name + ".weight", {rows, kMiniH},
+           std::vector<float>(v.begin() + row * kMiniH,
+                              v.begin() + (row + rows) * kMiniH));
+      row += rows;
+    }
   };
 
-  bf16("model.embed.weight", {kMiniVocab, kMiniH},
+  const std::string m = "language_model.model.";
+  bf16(m + "embed_tokens.weight", {kMiniVocab, kMiniH},
        Series(kMiniVocab * kMiniH, 0.03125f, 0.03125f));
-  bf16("model.embed_norm.weight", {kMiniH}, Series(kMiniH, 0.5f, 0.25f));
-  bf16("model.norm.weight", {kMiniH}, Series(kMiniH, 0.25f, 0.125f));
-  f32("model.final_input.query", {1, kMiniH}, Series(kMiniH, 0.0625f, 0.0625f));
-  bf16("lm_head.weight", {kMiniVocab, kMiniH},
+  bf16(m + "embed_norm.weight", {kMiniH}, Series(kMiniH, 0.5f, 0.25f));
+  bf16(m + "norm.weight", {kMiniH}, Series(kMiniH, 0.25f, 0.125f));
+  f32(m + "final_input.query", {kMiniH}, Series(kMiniH, 0.0625f, 0.0625f));
+  bf16("language_model.lm_head.weight", {kMiniVocab, kMiniH},
        Series(kMiniVocab * kMiniH, 0.03125f, 0.03125f));
 
+  std::vector<float> message_queries;
   for (int layer = 0; layer < 4; ++layer) {
-    const std::string p = "model.layers." + std::to_string(layer) + ".";
+    const std::string p = m + "layers." + std::to_string(layer) + ".";
+    const std::string a = p + "self_attn.";
     const bool sliding = layer == 0 || layer == 2;
     const bool core = layer == 1 || layer == 2;
 
     if (sliding) {
-      bf16(p + "attn.in_proj.weight", {30, kMiniH},
-           LayerSeries(layer, 240, 0.03125f));
-      bf16(p + "attn.k_conv", {4, 4}, LayerSeries(layer, 16, 0.0625f));
-      bf16(p + "attn.v_conv", {4, 4}, LayerSeries(layer, 16, 0.03125f));
-      bf16(p + "attn_norm.weight", {kMiniH}, LayerSeries(layer, 8, 0.5f));
+      bf16_rows(a, LayerSeries(layer, 240, 0.03125f),
+                {{"q_proj", 8}, {"k_proj", 4}, {"v_proj", 4},
+                 {"r_proj", 4}, {"gate_proj", 8}, {"sink_proj", 2}});
+      bf16(a + "k_sconv.conv.weight", {4, 4, 1}, LayerSeries(layer, 16, 0.0625f));
+      bf16(a + "v_sconv.conv.weight", {4, 4, 1}, LayerSeries(layer, 16, 0.03125f));
+      bf16(p + "input_layernorm.weight", {kMiniH}, LayerSeries(layer, 8, 0.5f));
     } else {
-      bf16(p + "attn.q_proj.weight", {22, kMiniH},
-           LayerSeries(layer, 176, 0.03125f));
-      bf16(p + "attn.k_proj.weight", {8, kMiniH},
-           LayerSeries(layer, 64, 0.0625f));
-      bf16(p + "attn.v_proj.weight", {8, kMiniH},
-           LayerSeries(layer, 64, 0.03125f));
-      bf16(p + "attn.k_static", {4, 4}, LayerSeries(layer, 16, 0.0625f));
-      bf16(p + "attn.v_static", {4, 4}, LayerSeries(layer, 16, 0.03125f));
-      bf16(p + "q_input_norm.weight", {kMiniH},
-           LayerSeries(layer, 8, 0.5f));
-      bf16(p + "k_input_norm.weight", {kMiniH},
-           LayerSeries(layer, 8, 0.25f));
-      bf16(p + "v_input_norm.weight", {kMiniH},
-           LayerSeries(layer, 8, 0.125f));
-      f32(p + "attn_input.query", {3, kMiniH},
-          LayerSeries(layer, 24, 0.0625f));
+      bf16_rows(a, LayerSeries(layer, 176, 0.03125f),
+                {{"q_proj", 8}, {"r_proj", 4}, {"gate_proj", 8}, {"sink_proj", 2}});
+      bf16_rows(a, LayerSeries(layer, 64, 0.0625f),
+                {{"k_proj", 4}, {"k_sconv.weight_proj", 4}});
+      bf16_rows(a, LayerSeries(layer, 64, 0.03125f),
+                {{"v_proj", 4}, {"v_sconv.weight_proj", 4}});
+      bf16(a + "k_sconv.static_weight", {4, 4}, LayerSeries(layer, 16, 0.0625f));
+      bf16(a + "v_sconv.static_weight", {4, 4}, LayerSeries(layer, 16, 0.03125f));
+      bf16(p + "q_input_layernorm.weight", {kMiniH}, LayerSeries(layer, 8, 0.5f));
+      bf16(p + "k_input_layernorm.weight", {kMiniH}, LayerSeries(layer, 8, 0.25f));
+      bf16(p + "v_input_layernorm.weight", {kMiniH}, LayerSeries(layer, 8, 0.125f));
+      f32(p + "attention_input.query", {3, kMiniH}, LayerSeries(layer, 24, 0.0625f));
     }
     if (layer == 2) {
-      f32(p + "attn_input.query", {1, kMiniH},
-          LayerSeries(layer, 8, 0.0625f));
+      f32(p + "attention_input.query", {kMiniH}, LayerSeries(layer, 8, 0.0625f));
     }
-    bf16(p + "attn.o_proj.weight", {kMiniH, kMiniH},
-         LayerSeries(layer, 64, 0.0625f));
-    bf16(p + "attn.q_scale", {2, 4}, LayerSeries(layer, 8, 0.5f));
-    bf16(p + "attn.r_scale", {2, 2}, LayerSeries(layer, 4, 0.5f));
-    bf16(p + "attn.rel_proj", {2, 16}, LayerSeries(layer, 32, 0.03125f));
-    bf16(p + "attn_conv", {kMiniH, 4}, LayerSeries(layer, 32, 0.0625f));
-    bf16(p + "mlp_conv", {kMiniH, 4}, LayerSeries(layer, 32, 0.03125f));
-    bf16(p + "mlp_norm.weight", {kMiniH}, LayerSeries(layer, 8, 0.25f));
-    f32(p + "mlp_input.query", {1, kMiniH},
-        LayerSeries(layer, 8, 0.03125f));
-    f32(p + "mlp.router_weight", {2, kMiniH},
-        LayerSeries(layer, 16, 0.0625f));
-    f32(p + "mlp.router_bias", {2}, LayerSeries(layer, 2, 0.03125f));
-    // Experts: gate/up rows interleaved into w13 (E, 2I, H).
-    {
-      std::vector<float> gate = LayerSeries(layer, 16 * kMiniH, 0.03125f);
-      std::vector<float> up = LayerSeries(layer, 16 * kMiniH, 0.015625f);
-      std::vector<float> w13(2 * 16 * kMiniH);
-      for (int e = 0; e < 2; ++e) {
-        for (int i = 0; i < 16; ++i) {
-          for (int j = 0; j < kMiniH; ++j) {
-            w13[(e * 16 + i) * kMiniH + j] =
-                (i % 2 == 0 ? gate[(e * 8 + i / 2) * kMiniH + j]
-                            : up[(e * 8 + i / 2) * kMiniH + j]);
-          }
-        }
-      }
-      bf16(p + "mlp.experts.w13.weight", {2, 16, kMiniH}, w13);
-    }
-    bf16(p + "mlp.experts.w2.weight", {2, kMiniH, 8},
-         LayerSeries(layer, 2 * kMiniH * 8, 0.03125f));
+    bf16(a + "o_proj.weight", {kMiniH, kMiniH}, LayerSeries(layer, 64, 0.0625f));
+    bf16(a + "q_scale", {2, 4}, LayerSeries(layer, 8, 0.5f));
+    bf16(a + "rel_scale", {2, 2}, LayerSeries(layer, 4, 0.5f));
+    bf16(a + "rel_proj", {2, 16}, LayerSeries(layer, 32, 0.03125f));
+    bf16(p + "attn_sconv.conv.weight", {kMiniH, 4, 1}, LayerSeries(layer, 32, 0.0625f));
+    bf16(p + "mlp_sconv.conv.weight", {kMiniH, 4, 1}, LayerSeries(layer, 32, 0.03125f));
+    bf16(p + "post_attention_layernorm.weight", {kMiniH}, LayerSeries(layer, 8, 0.25f));
+    f32(p + "mlp_input.query", {kMiniH}, LayerSeries(layer, 8, 0.03125f));
+    f32(p + "mlp.gate_weight", {2, kMiniH}, LayerSeries(layer, 16, 0.0625f));
+    f32(p + "mlp.e_score_correction_bias", {2}, LayerSeries(layer, 2, 0.03125f));
+    // Experts (E, I, H): 2 experts, intermediate 8.
+    const std::string sw = p + "mlp.switch_mlp.";
+    bf16(sw + "gate_proj.weight", {2, 8, kMiniH}, LayerSeries(layer, 16 * kMiniH, 0.03125f));
+    bf16(sw + "up_proj.weight", {2, 8, kMiniH}, LayerSeries(layer, 16 * kMiniH, 0.015625f));
+    bf16(sw + "down_proj.weight", {2, kMiniH, 8}, LayerSeries(layer, 2 * kMiniH * 8, 0.03125f));
     if (core) {
-      f32(p + "loop_down", {4, 2, kMiniH, 4},
-          LayerSeries(layer, 4 * 2 * kMiniH * 4, 0.03125f));
-      f32(p + "loop_gain_forget", {4, 4, 16},
-          LayerSeries(layer, 4 * 4 * 16, 0.03125f));
-      f32(p + "loop_message.query", {4, kMiniH},
-          LayerSeries(layer, 4 * kMiniH, 0.0625f));
+      // Per controller input i: down (rank 4, 2H) and gain/forget (H, rank 4).
+      const std::vector<float> down = LayerSeries(layer, 4 * 2 * kMiniH * 4, 0.03125f);
+      const std::vector<float> gain_forget = LayerSeries(layer, 4 * 4 * 16, 0.03125f);
+      const char* inputs[] = {"attn", "k", "v", "mlp"};
+      for (int i = 0; i < 4; ++i) {
+        std::vector<float> dw(4 * 2 * kMiniH), gw(kMiniH * 4), fw(kMiniH * 4);
+        for (int k = 0; k < 4; ++k)
+          for (int c = 0; c < 2 * kMiniH; ++c)
+            dw[k * 2 * kMiniH + c] = down[(i * 2 * kMiniH + c) * 4 + k];
+        for (int k = 0; k < kMiniH; ++k)
+          for (int r = 0; r < 4; ++r) {
+            gw[k * 4 + r] = gain_forget[(i * 4 + r) * 16 + k];
+            fw[k * 4 + r] = gain_forget[(i * 4 + r) * 16 + kMiniH + k];
+          }
+        const std::string c = p + "controllers." + inputs[i] + ".";
+        f32(c + "down_weight", {4, 2 * kMiniH}, dw);
+        f32(c + "gain_weight", {kMiniH, 4}, gw);
+        f32(c + "forget_weight", {kMiniH, 4}, fw);
+      }
+      const std::vector<float> q = LayerSeries(layer, 4 * kMiniH, 0.0625f);
+      message_queries.insert(message_queries.end(), q.begin(), q.end());
     }
   }
+  f32(m + "message_queries", {2, 4, kMiniH}, message_queries);
   WriteSafetensors(dir + "/model.safetensors", tensors);
 }
 

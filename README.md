@@ -156,7 +156,7 @@ From the running queue, the waiting queue and the free block count, it returns t
 | `src/core/` | Model config, process-wide GPU stream | `ModelConfig`, `SharedGpuStream` |
 | `src/tokenizer/` | Byte-level BPE, written from scratch | `ITokenizer`, `BpeTokenizer` |
 | `src/chat/` | Chat template, including the thinking-effort header | `ChatTemplate` |
-| `src/model/` | Safetensors parser, Metal IO loader, oMLX layout adapter, dequantization, attention, MoE, forward pass | `Weights`, `IModel`, `InklingModel`, `Attention`, `SparseMoE` |
+| `src/model/` | Safetensors parser, Metal IO loader, dequantization, attention, MoE, forward pass | `Weights`, `IModel`, `InklingModel`, `Attention`, `SparseMoE` |
 | `src/cache/` | KV storage and the KV admission budget | `CacheView`, `KVCache`, `BlockPool` |
 | `src/runtime/` | Step planning, sessions, step execution | `Engine`, `Scheduler`, `Session`, `Sequence` |
 | `src/sampling/` | Greedy and stochastic samplers | `ISampler`, `MakeSampler` |
@@ -262,8 +262,8 @@ Overall, the redesign reduces unnecessary memory operations, keeps KV allocation
 
 | Principle | Where it shows | What it buys |
 |---|---|---|
-| Single responsibility | Weight loading is five units: `safetensors.cpp` parses headers, `metal_io_loader.cpp` moves bytes, `omlx_adapter.cpp` maps a checkpoint layout, `dequant.cpp` unpacks formats, `weights.cpp` resolves names. `Scheduler` only plans, `Engine` executes, `BlockPool` only counts, `KVCache` only stores. | Each unit is testable alone; the scheduler and engine tests run on fakes in milliseconds. |
-| Open/closed | A new sampler implements `ISampler`, a new checkpoint layout is a new adapter, a new model implements `IModel`. | The runtime does not change for any of them. |
+| Single responsibility | Weight loading is four units: `safetensors.cpp` parses headers, `metal_io_loader.cpp` moves bytes, `dequant.cpp` unpacks formats, `weights.cpp` indexes tensors by name and infers their quantization. `Scheduler` only plans, `Engine` executes, `BlockPool` only counts, `KVCache` only stores. | Each unit is testable alone; the scheduler and engine tests run on fakes in milliseconds. |
+| Open/closed | A new sampler implements `ISampler`; a new model implements `IModel`. | The runtime does not change for any of them. |
 | Liskov substitution | `FakeModel`, `FakeSampler`, `FakeTokenizer` and `MockCache` replace the real classes in tests. | 126 test cases, most of them without the 16 GB checkpoint. |
 | Interface segregation | Attention sees `CacheView` (append, offset, conv state). Checkpoint, rollback and release exist only on `KVCache`, which only the engine uses. | Attention cannot touch the session lifecycle, and a cache mock needs three methods. |
 | Dependency inversion | `Engine` depends on `IModel`, `ITokenizer` and a `SamplerFactory`. `main.cpp`, the composition root, is the only file that names the concrete classes. | The model, tokenizer or sampler can change without touching the runtime. |
@@ -272,7 +272,7 @@ Overall, the redesign reduces unnecessary memory operations, keeps KV allocation
 |---|---|---|
 | Facade + pimpl | `Engine` exposes `Submit`, `Poll` and `Step`; `Engine::Impl` hides the scheduler, sessions and pool | The CLI and the server are thin front ends over one runtime |
 | Strategy + factory | `ISampler` with `GreedySampler` and `StochasticSampler`, built by `MakeSampler` and injected as `SamplerFactory`. In the load generator, `LocalK6` and `DaytonaK6` behind one k6-host interface | Per-request sampling; a deterministic `FakeSampler` in tests; the sweep runs unchanged wherever k6 runs |
-| Adapter | `FromOmlx` maps the oMLX checkpoint layout to canonical names; `OaiApi` maps token events to OpenAI JSON and SSE; `Repl` maps them to the terminal | One engine, several formats |
+| Adapter | `OaiApi` maps token events to OpenAI JSON and SSE; `Repl` maps them to the terminal | One engine, two front ends |
 | Default method | `IModel::ForwardBatch` defaults to a loop over `Forward` | Test fakes implement one method; `InklingModel` overrides it with packed batching |
 | Monitor | The server's worker thread runs `Step()` under one mutex; handlers wait on condition variables for the next step | The engine stays single-threaded with no locks inside it |
 | RAII | `KVCache` returns its blocks in its destructor; shard buffers and the worker thread clean up on scope exit | Error and preemption paths cannot leak KV budget |

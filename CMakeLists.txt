@@ -54,7 +54,6 @@ add_library(engine
   src/model/safetensors.cpp
   src/model/dequant.cpp
   src/model/metal_io_loader.cpp
-  src/model/omlx_adapter.cpp
   src/model/weights.cpp
   src/model/attention.cpp
   src/model/sconv.cpp

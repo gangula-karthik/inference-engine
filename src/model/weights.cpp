@@ -7,7 +7,6 @@
 #include "core/model_config.h"
 #include "model/dequant.h"
 #include "model/metal_io_loader.h"
-#include "model/omlx_adapter.h"
 #include "model/weights_internal.h"
 
 namespace {
@@ -51,11 +50,6 @@ void InferQuantization(const ModelConfig& cfg,
 
 }  // namespace
 
-const std::string& Weights::ResolveKey(const std::string& name) const {
-  auto ait = aliases_.find(name);
-  return ait != aliases_.end() ? ait->second : name;
-}
-
 std::string Weights::QuantKey(const std::string& key) const {
   constexpr const char* kWeightSuffix = ".weight";
   constexpr size_t kLen = 7;
@@ -78,47 +72,35 @@ Weights Weights::Load(const std::string& model_dir) {
   LoadResidentMetalIO(*archive, names, resident);
   const std::map<std::string, mx::array>* preloaded =
       resident.empty() ? nullptr : &resident;
-  if (IsOmlxLayout(names)) {
-    w.tensors_ = FromOmlx(archive, cfg, names, w.aliases_, preloaded);
-    for (const auto& n : names) {
-      if (!StartsWith(n, "mtp.") && !StartsWith(n, "model.mtp.")) {
-        w.origins_.insert(n);
-      }
-    }
-  } else {
-    for (const auto& n : names) {
-      w.tensors_.insert_or_assign(n, MakeArray(archive, preloaded, n));
-    }
+  for (const auto& n : names) {
+    w.tensors_.insert_or_assign(n, MakeArray(archive, preloaded, n));
   }
   InferQuantization(cfg, w.tensors_, w.quants_);
   return w;
 }
 
 bool Weights::Has(const std::string& name) const {
-  return tensors_.count(name) > 0 || aliases_.count(name) > 0 ||
-         origins_.count(name) > 0;
+  return tensors_.count(name) > 0;
 }
 
 const mx::array& Weights::Raw(const std::string& name) const {
-  const std::string& key = ResolveKey(name);
-  auto it = tensors_.find(key);
+  auto it = tensors_.find(name);
   if (it == tensors_.end()) throw std::runtime_error("missing tensor: " + name);
   return it->second;
 }
 
 const mx::array& Weights::Get(const std::string& name) const {
-  const std::string& key = ResolveKey(name);
-  auto it = tensors_.find(key);
+  auto it = tensors_.find(name);
   if (it == tensors_.end()) throw std::runtime_error("missing tensor: " + name);
   // quants_ are keyed by the parameter path without the ".weight" suffix;
   // scales/biases siblings hang off that same path.
-  const std::string quant_key = QuantKey(key);
+  const std::string quant_key = QuantKey(name);
   auto qit = quants_.find(quant_key);
   if (qit != quants_.end() && qit->second.quantized() &&
       (it->second.dtype() == mx::uint32 || it->second.dtype() == mx::uint8)) {
     const QuantInfo& q = qit->second;
     auto sit = tensors_.find(quant_key + ".scales");
-    if (sit == tensors_.end()) throw std::runtime_error("missing scales for " + key);
+    if (sit == tensors_.end()) throw std::runtime_error("missing scales for " + name);
     mx::array out = [&]() {
       if (q.mode == "affine") {
         auto bit = tensors_.find(quant_key + ".biases");
@@ -149,7 +131,7 @@ const mx::array& Weights::Get(const std::string& name) const {
 
 const QuantInfo& Weights::Quant(const std::string& name) const {
   static const QuantInfo kNone;
-  const std::string quant_key = QuantKey(ResolveKey(name));
+  const std::string quant_key = QuantKey(name);
   auto it = quants_.find(quant_key);
   return it != quants_.end() ? it->second : kNone;
 }

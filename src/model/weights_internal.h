@@ -27,22 +27,6 @@ inline bool EndsWith(const std::string& s, const std::string& suffix) {
          s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-inline std::string ReplaceAll(std::string s, const std::string& from,
-                              const std::string& to) {
-  size_t pos = 0;
-  while ((pos = s.find(from, pos)) != std::string::npos) {
-    s.replace(pos, from.size(), to);
-    pos += to.size();
-  }
-  return s;
-}
-
-// std::map::operator[] needs a default-constructible value; mx::array is not.
-inline void Put(std::map<std::string, mx::array>& m, const std::string& key,
-                mx::array value) {
-  m.insert_or_assign(key, std::move(value));
-}
-
 inline mx::Dtype DtypeFromSafetensors(const std::string& tensor,
                                       const std::string& dtype) {
   if (dtype == "F64") return mx::float64;
@@ -95,32 +79,6 @@ inline mx::array MakeArray(const ArchivePtr& archive, Preloaded preloaded,
   mx::Shape shape(meta->shape.begin(), meta->shape.end());
   return MakeArrayFromBytes(archive, archive->Data(name), std::move(shape),
                             dtype);
-}
-
-// Contiguous slice of leading rows (dim 0), zero-copy when aligned.
-inline mx::array MakeRowSlice(const ArchivePtr& archive, Preloaded preloaded,
-                              const std::string& name, size_t row_start,
-                              size_t row_count) {
-  if (preloaded != nullptr) {
-    auto it = preloaded->find(name);
-    if (it != preloaded->end()) {
-      mx::Shape start(it->second.ndim(), 0);
-      mx::Shape stop = it->second.shape();
-      start[0] = static_cast<int>(row_start);
-      stop[0] = static_cast<int>(row_start + row_count);
-      return mx::slice(it->second, start, stop);
-    }
-  }
-  const TensorMeta* meta = archive->Find(name);
-  if (meta == nullptr) throw std::runtime_error("missing tensor: " + name);
-  mx::Dtype dtype = DtypeFromSafetensors(name, meta->dtype);
-  mx::Shape shape(meta->shape.begin(), meta->shape.end());
-  size_t row_len = 1;
-  for (size_t i = 1; i < meta->shape.size(); ++i) row_len *= meta->shape[i];
-  const uint8_t* data =
-      archive->Data(name) + row_start * row_len * dtype.size();
-  shape[0] = static_cast<int>(row_count);
-  return MakeArrayFromBytes(archive, data, std::move(shape), dtype);
 }
 
 }  // namespace weights_internal

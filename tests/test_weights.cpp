@@ -277,84 +277,31 @@ const char* kMiniConfig = R"({
   }
 })";
 
-// Tiny oMLX-layout layer. Sizes: q=8, kv=4, r=4, gate=8, sink=2, wp=4.
-// Layers 0/2 are sliding (in_proj), 1/3 global (split q/k/v), 1/2 core (loop).
-std::vector<std::pair<std::string, RawTensor>> MiniLayerTensors(int layer) {
-  const bool sliding = (layer == 0 || layer == 2);
-  const bool core = (layer == 1 || layer == 2);
-  const std::string p = "model.layers." + std::to_string(layer) + ".";
-  std::vector<std::pair<std::string, RawTensor>> ts;
-  auto add = [&ts](const std::string& n, RawTensor t) {
-    ts.push_back({n, std::move(t)});
-  };
-  if (sliding) {
-    add(p + "attn.in_proj.weight", {"BF16", {30, 8}, BF16(Ramp(240))});
-    add(p + "attn.k_conv", {"BF16", {4, 4}, BF16(Ramp(16))});
-    add(p + "attn.v_conv", {"BF16", {4, 4}, BF16(Ramp(16, 100.0f))});
-    add(p + "attn_input.query", {"F32", {8}, F32(Ramp(8))});
-  } else {
-    add(p + "attn.q_proj.weight", {"BF16", {22, 8}, BF16(Ramp(176))});
-    add(p + "attn.k_proj.weight", {"BF16", {8, 8}, BF16(Ramp(64))});
-    add(p + "attn.v_proj.weight", {"BF16", {8, 8}, BF16(Ramp(64, 100.0f))});
-    add(p + "attn.k_static", {"BF16", {4}, BF16(Ramp(4))});
-    add(p + "attn.v_static", {"BF16", {4}, BF16(Ramp(4, 10.0f))});
-    add(p + "q_input_norm.weight", {"BF16", {8}, BF16(Ramp(8))});
-    add(p + "k_input_norm.weight", {"BF16", {8}, BF16(Ramp(8, 10.0f))});
-    add(p + "v_input_norm.weight", {"BF16", {8}, BF16(Ramp(8, 20.0f))});
-    add(p + "attn_input.query", {"F32", {3, 8}, F32(Ramp(24))});
-  }
-  add(p + "attn_norm.weight", {"BF16", {8}, BF16(Ramp(8))});
-  add(p + "mlp_norm.weight", {"BF16", {8}, BF16(Ramp(8, 10.0f))});
-  add(p + "attn.q_scale", {"BF16", {2, 4}, BF16(Ramp(8))});
-  add(p + "attn.r_scale", {"BF16", {2, 2}, BF16(Ramp(4))});
-  add(p + "attn.rel_proj", {"BF16", {2, 4}, BF16(Ramp(8))});
-  add(p + "attn.o_proj.weight", {"BF16", {8, 8}, BF16(Ramp(64))});
-  add(p + "attn_conv", {"BF16", {4, 4}, BF16(Ramp(16))});
-  add(p + "mlp_conv", {"BF16", {4, 4}, BF16(Ramp(16, 10.0f))});
-  add(p + "mlp.router_weight", {"F32", {2, 8}, F32(Ramp(16))});
-  add(p + "mlp.router_bias", {"F32", {2}, F32(Ramp(2))});
-  std::vector<uint8_t> q13, q2;
-  for (int e = 0; e < 2; ++e)
-    for (int r = 0; r < 16; ++r)
-      for (int k = 0; k < 8; ++k)
-        q13.push_back(static_cast<uint8_t>((e * 16 + r) * 8 + k));
-  for (int e = 0; e < 2; ++e)
-    for (int r = 0; r < 8; ++r)
-      for (int k = 0; k < 8; ++k)
-        q2.push_back(static_cast<uint8_t>((e * 8 + r) * 8 + k));
-  add(p + "mlp.experts.w13.weight", {"U32", {2, 16, 2}, Pack8(q13)});
-  add(p + "mlp.experts.w13.scales",
-      {"BF16", {2, 16, 2}, BF16(std::vector<float>(64, 1.0f))});
-  add(p + "mlp.experts.w13.biases",
-      {"BF16", {2, 16, 2}, BF16(std::vector<float>(64, 0.0f))});
-  add(p + "mlp.experts.w2.weight", {"U32", {2, 8, 2}, Pack8(q2)});
-  add(p + "mlp.experts.w2.scales",
-      {"BF16", {2, 8, 2}, BF16(std::vector<float>(32, 1.0f))});
-  add(p + "mlp.experts.w2.biases",
-      {"BF16", {2, 8, 2}, BF16(std::vector<float>(32, 0.0f))});
-  add(p + "mlp_input.query", {"F32", {8}, F32(Ramp(8))});
-  if (core) {
-    add(p + "loop_down", {"F32", {4, 2, 8, 4}, F32(Ramp(256))});
-    add(p + "loop_gain_forget", {"F32", {4, 4, 16}, F32(Ramp(256, 1000.0f))});
-    add(p + "loop_message.query", {"F32", {4, 8}, F32(Ramp(32))});
-  }
-  return ts;
-}
-
-TEST_CASE("load mini omlx model") {
-  const std::string dir = MakeDir("mini");
+TEST_CASE("load sharded checkpoint with quantized experts") {
+  const std::string dir = MakeDir("sharded");
   WriteFileText(dir + "/config.json", kMiniConfig);
 
+  // Affine 8-bit experts on layer 0 (groups of 4, four values per uint32),
+  // plus two unquantized tensors.
+  const std::string sw = "language_model.model.layers.0.mlp.switch_mlp.";
+  auto expert = [](int offset) {
+    std::vector<uint8_t> q;
+    for (int i = 0; i < 2 * 8 * 8; ++i) q.push_back(static_cast<uint8_t>(offset + i));
+    return q;
+  };
   std::vector<std::pair<std::string, RawTensor>> all;
-  for (int layer = 0; layer < 4; ++layer) {
-    auto ts = MiniLayerTensors(layer);
-    all.insert(all.end(), ts.begin(), ts.end());
+  const std::vector<std::pair<std::string, int>> experts = {
+      {"gate_proj", 0}, {"up_proj", 128}, {"down_proj", 0}};
+  for (const auto& [proj, offset] : experts) {
+    all.push_back({sw + proj + ".weight", {"U32", {2, 8, 2}, Pack8(expert(offset))}});
+    all.push_back({sw + proj + ".scales",
+                   {"BF16", {2, 8, 2}, BF16(std::vector<float>(32, 1.0f))}});
+    all.push_back({sw + proj + ".biases",
+                   {"BF16", {2, 8, 2}, BF16(std::vector<float>(32, 0.0f))}});
   }
-  all.push_back({"model.embed.weight", {"F32", {16, 8}, F32(Ramp(128))}});
-  all.push_back({"model.norm.weight", {"BF16", {8}, BF16(Ramp(8))}});
-  all.push_back({"lm_head.weight", {"F32", {16, 8}, F32(Ramp(128, 100.0f))}});
-  all.push_back({"model.final_input.query", {"F32", {8}, F32(Ramp(8))}});
-  all.push_back({"mtp.head.weight", {"F32", {4}, F32(Ramp(4))}});
+  all.push_back({"language_model.model.embed_tokens.weight",
+                 {"F32", {16, 8}, F32(Ramp(128))}});
+  all.push_back({"language_model.model.norm.weight", {"BF16", {8}, BF16(Ramp(8))}});
 
   // Split across two shards with an index, like the real checkpoint.
   const size_t half = all.size() / 2;
@@ -380,167 +327,44 @@ TEST_CASE("load mini omlx model") {
   WriteFileText(dir + "/model.safetensors.index.json", index.str());
 
   auto w = Weights::Load(dir);
-  const std::string l0 = "language_model.model.layers.0.";
-  const std::string l1 = "language_model.model.layers.1.";
-  const std::string a0 = l0 + "self_attn.";
+  CHECK(w.Names().size() == all.size());
 
-  // Original oMLX names stay addressable; mtp is skipped.
-  CHECK(w.Has("model.layers.0.attn.in_proj.weight"));
-  CHECK(w.Has("model.layers.0.attn_norm.weight"));
-  CHECK(w.Has("model.embed.weight"));
-  CHECK_FALSE(w.Has("mtp.head.weight"));
-  bool saw_mtp = false;
-  for (const auto& n : w.Names()) {
-    if (n.find("mtp") != std::string::npos) saw_mtp = true;
-  }
-  CHECK_FALSE(saw_mtp);
+  // Quantization is inferred from the scales: affine, 8 bits, groups of 4.
+  const QuantInfo& q = w.Quant(sw + "gate_proj");
+  CHECK(q.quantized());
+  CHECK(q.mode == "affine");
+  CHECK(q.bits == 8);
+  CHECK(q.group_size == 4);
+  CHECK(w.Quant(sw + "down_proj").bits == 8);
+  CHECK_FALSE(w.Quant("language_model.model.embed_tokens.weight").quantized());
 
-  // Sliding in_proj row split [q(8), k(4), v(4), r(4), gate(8), sink(2)] x 8.
-  const auto in_proj = Ramp(240);
-  auto qv = ToFloats(w.Get(a0 + "q_proj.weight"));
-  REQUIRE(qv.size() == 64);
-  for (int i = 0; i < 64; ++i) CHECK(qv[i] == in_proj[i]);
-  auto kvv = ToFloats(w.Get(a0 + "k_proj.weight"));
-  REQUIRE(kvv.size() == 32);
-  for (int i = 0; i < 32; ++i) CHECK(kvv[i] == in_proj[64 + i]);
-  auto vv = ToFloats(w.Get(a0 + "v_proj.weight"));
-  REQUIRE(vv.size() == 32);
-  for (int i = 0; i < 32; ++i) CHECK(vv[i] == in_proj[96 + i]);
-  auto rv = ToFloats(w.Get(a0 + "r_proj.weight"));
-  REQUIRE(rv.size() == 32);
-  for (int i = 0; i < 32; ++i) CHECK(rv[i] == in_proj[128 + i]);
-  auto gtv = ToFloats(w.Get(a0 + "gate_proj.weight"));
-  REQUIRE(gtv.size() == 64);
-  for (int i = 0; i < 64; ++i) CHECK(gtv[i] == in_proj[160 + i]);
-  CHECK(w.Get(a0 + "sink_proj.weight").shape() == mx::Shape{2, 8});
-  CHECK(w.Get(a0 + "k_sconv.conv.weight").shape() == mx::Shape{4, 4, 1});
-  CHECK(w.Get(a0 + "v_sconv.conv.weight").shape() == mx::Shape{4, 4, 1});
-  auto ln = ToFloats(w.Get(l0 + "input_layernorm.weight"));
-  REQUIRE(ln.size() == 8);
-  for (int i = 0; i < 8; ++i) CHECK(ln[i] == Ramp(8)[i]);
-
-  // Global layer split: q_proj [q(8), r(4), gate(8), sink(2)],
-  // k_proj [k(4), k_sconv.weight_proj(4)].
-  const auto gq = Ramp(176);
-  auto gqv = ToFloats(w.Get(l1 + "self_attn.q_proj.weight"));
-  REQUIRE(gqv.size() == 64);
-  for (int i = 0; i < 64; ++i) CHECK(gqv[i] == gq[i]);
-  auto grv = ToFloats(w.Get(l1 + "self_attn.r_proj.weight"));
-  REQUIRE(grv.size() == 32);
-  for (int i = 0; i < 32; ++i) CHECK(grv[i] == gq[64 + i]);
-  CHECK(w.Get(l1 + "self_attn.gate_proj.weight").shape() ==
-        mx::Shape{8, 8});
-  CHECK(w.Get(l1 + "self_attn.sink_proj.weight").shape() ==
-        mx::Shape{2, 8});
-  const auto gk = Ramp(64);
-  auto gkv = ToFloats(w.Get(l1 + "self_attn.k_proj.weight"));
-  REQUIRE(gkv.size() == 32);
-  for (int i = 0; i < 32; ++i) CHECK(gkv[i] == gk[i]);
-  auto wpv = ToFloats(w.Get(l1 + "self_attn.k_sconv.weight_proj.weight"));
-  REQUIRE(wpv.size() == 32);
-  for (int i = 0; i < 32; ++i) CHECK(wpv[i] == gk[32 + i]);
-  auto sw = ToFloats(w.Get(l1 + "self_attn.k_sconv.static_weight"));
-  REQUIRE(sw.size() == 4);
-  for (int i = 0; i < 4; ++i) CHECK(sw[i] == Ramp(4)[i]);
-  auto qn = ToFloats(w.Get(l1 + "q_input_layernorm.weight"));
-  REQUIRE(qn.size() == 8);
-  for (int i = 0; i < 8; ++i) CHECK(qn[i] == Ramp(8)[i]);
-
-  // Query reshapes and renames.
-  CHECK(w.Get(l0 + "attention_input.query").shape() == mx::Shape{8});
-  CHECK(w.Get(l1 + "attention_input.query").shape() == mx::Shape{3, 8});
-  CHECK(w.Get(l0 + "mlp_input.query").shape() == mx::Shape{8});
-  auto rw = ToFloats(w.Get(l0 + "mlp.gate_weight"));
-  REQUIRE(rw.size() == 16);
-  for (int i = 0; i < 16; ++i) CHECK(rw[i] == Ramp(16)[i]);
-  CHECK(w.Get(l0 + "mlp.e_score_correction_bias").shape() ==
-        mx::Shape{2});
-  CHECK(w.Get(l0 + "post_attention_layernorm.weight").shape() ==
-        mx::Shape{8});
-  CHECK(w.Get(l0 + "attn_sconv.conv.weight").shape() ==
-        mx::Shape{4, 4, 1});
-  CHECK(w.Get(l0 + "mlp_sconv.conv.weight").shape() ==
-        mx::Shape{4, 4, 1});
-  CHECK(w.Get(a0 + "rel_proj").shape() == mx::Shape{2, 4});
-
-  // Quantized experts: classification, lazy dequant, interleaved gate/up.
-  const QuantInfo& qg = w.Quant(l0 + "mlp.switch_mlp.gate_proj");
-  CHECK(qg.quantized());
-  CHECK(qg.mode == "affine");
-  CHECK(qg.bits == 8);
-  CHECK(qg.group_size == 4);
-  CHECK(w.Quant(l0 + "mlp.switch_mlp.down_proj").bits == 8);
-  CHECK_FALSE(
-      w.Quant("language_model.model.embed_tokens.weight").quantized());
-
-  auto gate = w.Get(l0 + "mlp.switch_mlp.gate_proj.weight");
+  // Get() dequantizes on first use and keeps the result.
+  CHECK(w.BytesResident() == 0);
+  auto gate = w.Get(sw + "gate_proj.weight");
   CHECK(gate.dtype() == mx::bfloat16);
   CHECK(gate.shape() == mx::Shape{2, 8, 8});
   const size_t resident_after_gate = w.BytesResident();
   CHECK(resident_after_gate == 2 * 8 * 8 * 2);  // bf16 bytes
-  w.Get(l0 + "mlp.switch_mlp.gate_proj.weight");
+  w.Get(sw + "gate_proj.weight");
   CHECK(w.BytesResident() == resident_after_gate);  // cached, no re-dequant
 
   auto gate_v = ToFloats(gate);
-  auto up_v = ToFloats(w.Get(l0 + "mlp.switch_mlp.up_proj.weight"));
-  auto down_v = ToFloats(w.Get(l0 + "mlp.switch_mlp.down_proj.weight"));
+  auto up_v = ToFloats(w.Get(sw + "up_proj.weight"));
+  auto down_v = ToFloats(w.Get(sw + "down_proj.weight"));
   REQUIRE(gate_v.size() == 128);
   REQUIRE(up_v.size() == 128);
   REQUIRE(down_v.size() == 128);
-  for (int e = 0; e < 2; ++e) {
-    for (int i = 0; i < 8; ++i) {
-      for (int k = 0; k < 8; ++k) {
-        const size_t idx = (e * 8 + i) * 8 + k;
-        CHECK(gate_v[idx] == static_cast<float>((e * 16 + 2 * i) * 8 + k));
-        CHECK(up_v[idx] == static_cast<float>((e * 16 + 2 * i + 1) * 8 + k));
-        CHECK(down_v[idx] == static_cast<float>((e * 8 + i) * 8 + k));
-      }
-    }
+  for (size_t i = 0; i < 128; ++i) {
+    CHECK(gate_v[i] == static_cast<float>(i));
+    CHECK(up_v[i] == static_cast<float>(128 + i));
+    CHECK(down_v[i] == static_cast<float>(i));
   }
 
-  // Loop controllers on core layer 1.
-  CHECK(w.Get(l1 + "controllers.attn.down_weight").shape() ==
-        mx::Shape{4, 16});
-  CHECK(w.Get(l1 + "controllers.k.down_weight").shape() ==
-        mx::Shape{4, 16});
-  CHECK(w.Get(l1 + "controllers.attn.gain_weight").shape() ==
-        mx::Shape{8, 4});
-  CHECK(w.Get(l1 + "controllers.mlp.forget_weight").shape() ==
-        mx::Shape{8, 4});
-  auto dw = ToFloats(w.Get(l1 + "controllers.attn.down_weight"));
-  REQUIRE(dw.size() == 64);
-  CHECK(dw[0] == 0.5f);           // down[0][0][0][0]
-  CHECK(dw[1] == 1.5f);           // down[0][0][1][0]
-  CHECK(dw[8] == 0.5f + 8.0f);    // down[0][1][0][0]
-  auto gw = ToFloats(w.Get(l1 + "controllers.attn.gain_weight"));
-  REQUIRE(gw.size() == 32);
-  CHECK(gw[0] == 1000.0f);        // gain[0][0] = gf[0][0][0]
-  CHECK(gw[1] == 1004.0f);        // gain[0][1] = gf[0][1][0]
-  CHECK(gw[4] == 1000.25f);       // gain[1][0] = gf[0][0][1]
-  auto fw = ToFloats(w.Get(l1 + "controllers.attn.forget_weight"));
-  REQUIRE(fw.size() == 32);
-  CHECK(fw[0] == 1002.0f);        // forget[0][0] = gf[0][0][8]
-
-  // message_queries stacks core layers in order.
-  auto mq = w.Get("language_model.model.message_queries");
-  CHECK(mq.shape() == mx::Shape{2, 4, 8});
-  auto mqv = ToFloats(mq);
-  REQUIRE(mqv.size() == 64);
-  for (int i = 0; i < 32; ++i) CHECK(mqv[i] == Ramp(32)[i]);
-  for (int i = 0; i < 32; ++i) CHECK(mqv[32 + i] == Ramp(32)[i]);
-
-  // Top-level renames.
+  // Unquantized tensors pass through unchanged.
   auto embed = ToFloats(w.Get("language_model.model.embed_tokens.weight"));
   REQUIRE(embed.size() == 128);
   for (int i = 0; i < 128; ++i) CHECK(embed[i] == Ramp(128)[i]);
-  auto head = ToFloats(w.Get("language_model.lm_head.weight"));
-  REQUIRE(head.size() == 128);
-  for (int i = 0; i < 128; ++i) CHECK(head[i] == Ramp(128, 100.0f)[i]);
-  CHECK(w.Get("language_model.model.final_input.query").shape() ==
-        mx::Shape{8});
-  CHECK(w.Get("language_model.model.norm.weight").shape() ==
-        mx::Shape{8});
-
+  CHECK(w.Get("language_model.model.norm.weight").shape() == mx::Shape{8});
 }
 
 TEST_CASE("load native layout passthrough") {
