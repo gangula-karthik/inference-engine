@@ -457,22 +457,24 @@ The [recorded results](loadgen/results-daytona.json) include the server footprin
 
 ## Limitations
 
-- **Dispatch overhead.** The bandwidth estimate put eight decode rows at 24 ms. The packed step takes 81 ms because attention and short convolutions still dispatch per request across 48 layer visits.
-- **Prefill delays ongoing replies.** Prefill took 1.7 ms per token versus the 1.6 ms budget. A 128-token chunk takes about 0.22 s by itself, putting mixed steps with eight decode rows into the 0.2–0.5 s histogram bucket.
-- **Batch-dependent rounding.** Changing batch size changes how kernels accumulate results. See [Testing and Validation](#testing-and-validation) for the parity measurements.
-- **Memory accounting.** The KV budget excludes MLX's allocator cache and the overlap when a global KV slab grows, which can temporarily add up to 1 GiB at 32K context. The server does not export process footprint.
-- **Out of scope.** The server is intended for trusted local use and listens on all IPv4 interfaces. It has no built-in authentication, rate limiting or TLS configuration. Image input and live CLI telemetry beyond `/stats` are also out of scope.
+- **Decode speed.** With eight users, one decode step took 81 ms. The 24 ms estimate covers only the time to read about 13 GB at peak memory bandwidth. The GPU also runs attention and short convolutions separately for each request at each of the 48 layer visits.
+- **Delays between tokens.** The scheduler can process up to 128 prompt tokens in the same step as ongoing replies. Each reply must wait for the step to finish. With eight users, the estimated median gap between tokens was 77 ms. The estimated 99th percentile was 467 ms.
+- **Memory use.** The 12 GiB limit applies to the KV cache. MLX also keeps unused buffers for later use. When the global KV cache grows, the old and new buffers can briefly coexist. At 32K tokens, this can require up to 1 GiB of extra memory per session.
+- **Latency estimates.** The server groups all token gaps above 200 ms and up to 500 ms in one histogram bucket. The load test estimates percentiles within this range by interpolation.
+- **Output differences.** A change in batch size can change the order of calculations. Small rounding differences can then change which token has the highest score. The [batch test](#testing-and-validation) found the same top token in 98.4% of comparisons.
+- **Cache reuse.** A new request can reuse a prefix from an idle session. Two active sessions with the same prefix each store a separate copy of its keys and values.
+- **Server access.** The server listens on all IPv4 interfaces. It has no built-in authentication, rate limits or TLS. The intended environment is a trusted network.
+- **Input and monitoring.** The engine accepts text only. The CLI shows statistics for the last turn with `/stats`. Live metrics are available through the server's `/metrics` endpoint.
 
 ## Future Improvements
 
-1. **Batched decode attention.** Pad each sequence's KV view to a common length, run one SDPA call with per-row masks, and batch the short-convolution states. This would reduce the per-request dispatches during packed decode.
-2. **Smaller or adaptive prefill chunks.** Use 64–96 tokens while decoders are waiting and larger chunks when they are not, to reduce tail latency, with a possible increase in TTFT.
-3. **Enforce the memory budget in MLX.** Set `mx::set_memory_limit` to 36 GiB, cap the buffer cache with `mx::set_cache_limit`, and export the process footprint as a `/metrics` gauge.
-4. **Finer histogram buckets around 0.25 s,** to narrow the range over which tail quantiles are interpolated.
-5. **Batch-invariant kernels** for exact batch parity.
-6. **Cross-user prefix sharing.** This needs a paged-attention Metal kernel that reads shared blocks in place.
-7. **Speculative decoding.** The model's config defines a 3-layer multi-token-prediction (MTP) head, but this 4-bit conversion ships none of its weights. Using it would need those weights, a draft stack, acceptance sampling and KV rollback for rejected drafts. The existing checkpoints provide a starting point.
-8. **A fuller load model.** An open-loop scenario (k6 `constant-arrival-rate`) to find where the queue grows without bound, a streaming client for client-side TTFT, multi-turn virtual users to exercise KV reuse under load, and a mix of prompt lengths.
+1. **Batch attention and short convolutions.** The GPU could process several requests together at each layer. Each request would need a mask to exclude padding from attention. Tests with different context lengths would show whether fewer GPU calls offset the cost of padding.
+2. **Adjust the prefill budget.** The scheduler could process 64 or 96 prompt tokens per step while it generates replies. It could use the full 128-token budget at other times. Smaller steps could reduce gaps between tokens but increase the time to the first token for new requests.
+3. **Monitor total memory use.** The server could report its memory use through `/metrics` and delay new requests as it approaches 36 GiB. MLX treats `mx::set_memory_limit` as a guideline for its own allocations. A separate setting, `mx::set_cache_limit`, controls how much unused memory MLX keeps.
+4. **Reduce output differences across batch sizes.** GPU kernels could add values in the same order for each batch size. The `batch_probe` tool could check whether this improves agreement and measure the effect on decode speed.
+5. **Share common prompt prefixes.** Active sessions could share one read-only copy of the keys and values for a common system prompt. One option is a Metal attention kernel that reads shared cache blocks directly. Each session would keep its own reply data.
+6. **Test speculative decoding.** The model configuration specifies a three-layer multi-token prediction head. The current 4-bit checkpoint lacks its weights. With those weights, the head could propose several tokens for the main model to check in one pass. The engine would need to verify each proposal and restore the cache to the last accepted token after a rejection.
+7. **Expand the load tests.** A k6 test with a fixed request rate (`constant-arrival-rate`) could show when the queue starts to grow. A streaming client could measure time to first token over the network. Multi-turn conversations with different prompt lengths could test cache reuse under load.
 
 ## Getting Started
 
