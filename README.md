@@ -294,26 +294,49 @@ Overall, the redesign reduces unnecessary memory operations, keeps KV allocation
 
 ## Implementation
 
-### Weight loading
+### Weight Loading Optimised for Apple Silicon
 
-The first loader mmap'd each shard and wrapped tensors in no-copy Metal buffers. Its "load" moved no bytes: all 16 GiB faulted in, page by page, during the first forward pass, so the first token arrived 12 s after start. MLX's own `mx::load` offered no fast path (`Load::eval_gpu` is not implemented on Metal), so the engine has its own loader:
+#### The initial problem
 
-1. **Metal IO.** A high-priority `MTL::IOCommandQueue` DMA-reads file bytes into MLX-allocated shared buffers, so weights are resident before the first request. The mmap path stays as a fallback.
-2. **Coalesced reads.** Contiguous tensors are read together: 1,627 per-tensor reads became about 18 large reads. Aligned tensors become zero-copy views into the shard buffer; a misaligned tensor gets an aligned copy. Reads go in 1 GiB pieces because `loadBuffer`, like `pread`, fails at 2 GiB (`INT_MAX`), and it fails silently unless the status is checked.
-3. **Read only what is used.** Each shard's tensors are grouped into runs that split at gaps over 16 MiB, so the unused vision tower (0.64 GB inside the last shard) is never read.
-4. **Port first.** The HTTP port binds before the weights load: `/health` reports `loading` and `/v1/*` return 503, so clients wait on a status instead of retrying a refused connection.
+The original loader used `mmap` to map each weight shard and wrapped the tensors in zero-copy Metal buffers. However, this did not actually load the weights into memory. Instead, all 16 GiB were brought in gradually through page faults during the first forward pass. This delayed the first generated token by 12 seconds.
 
-| | mmap | Metal IO, per tensor | Metal IO, coalesced |
-|---|---|---|---|
-| Weight load, cold cache | 7.49 s | 2.72 s | 2.27 s |
-| Weight load, warm cache | 1.13 s ¹ | 1.65–1.95 s | 1.37–1.73 s |
-| Start-up to first token, warm | 12.0 s | 9.5 s | 7.8 s |
-| Resident weights | 17.3 GB | 17.3 GB | 17.3 GB |
-| Port answers after | full load | 2.66 s | 0.02 s |
+MLX's built-in `mx::load` was not a suitable alternative because `Load::eval_gpu` is not implemented for Metal.
 
-<sub>¹ No bytes moved; the cost reappeared as page faults in the first forward pass. Cold means the page cache was evicted first.</sub>
+To address this, the engine introduced a custom Metal-based loader.
 
-A cold load now runs at the SSD's sequential speed (2.27 s for 17.3 GB, about 7.6 GB/s), so faster I/O code cannot shorten it; only reading fewer bytes can. Coalescing also lifted decode from 0.9 to 1.1 tok/s at the time, because 1,627 small allocations became 4 page-aligned ones.
+#### Key improvements
+
+1. **Direct Metal I/O:** A high-priority `MTL::IOCommandQueue` reads weight files directly into MLX-allocated shared buffers using DMA. This ensures weights are resident before the first request. The original mmap loader remains available as a fallback.
+
+2. **Coalesced reads:** Instead of reading each tensor separately, contiguous tensors are grouped into larger reads. This reduces 1,627 individual reads to approximately 18 large reads. Aligned tensors become zero-copy views into the shard buffer, while misaligned tensors are copied into aligned buffers. Reads are limited to 1 GiB chunks because `loadBuffer` fails beyond 2 GiB (`INT_MAX`). The return status must also be checked, as failures can otherwise go unnoticed.
+
+3. **Skip unused weights:** Tensor reads are grouped into contiguous runs, splitting whenever gaps exceed 16 MiB. This avoids loading the unused vision tower, which accounts for 0.64 GB in the final shard.
+
+4. **Bind the HTTP port early:** The server now binds its HTTP port before loading weights. During loading, `/health` reports `loading` and `/v1/*` returns HTTP 503. This allows clients to check server readiness instead of repeatedly retrying a refused connection.
+
+#### Performance comparison
+
+| Metric                      |      mmap | Metal IO (per tensor) | Metal IO (coalesced) |
+| --------------------------- | --------: | --------------------: | -------------------: |
+| Cold weight load            |    7.49 s |                2.72 s |               2.27 s |
+| Warm weight load            |   1.13 s¹ |           1.65–1.95 s |          1.37–1.73 s |
+| Warm startup to first token |    12.0 s |                 9.5 s |                7.8 s |
+| Resident weights            |   17.3 GB |               17.3 GB |              17.3 GB |
+| HTTP port available after   | Full load |                2.66 s |               0.02 s |
+
+¹ The mmap loader does not physically read the weights during loading. The cost is deferred to page faults during the first forward pass.
+
+*Cold loads were measured after evicting the page cache.*
+
+#### Results
+
+The coalesced Metal loader reduces cold weight-loading time to 2.27 seconds for 17.3 GB, achieving approximately 7.6 GB/s, close to sequential SSD throughput.
+
+At this point, storage bandwidth becomes the main bottleneck. Further improvements to the I/O implementation are unlikely to significantly reduce loading time and the only way i feel to speed up is to read fewer bytes.
+
+Coalescing also improved decoding throughput from 0.9 to 1.1 tokens/s. This was attributed to reducing 1,627 small allocations to just four page-aligned allocations.
+
+Overall, the new loader moves weight loading out of the first inference pass, reduces unnecessary reads and makes the server available much earlier.
 
 ### Profiling-driven optimizations
 
