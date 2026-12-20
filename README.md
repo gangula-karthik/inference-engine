@@ -12,7 +12,7 @@ A from-scratch LLM inference engine for Apple Silicon, written in C++17 on [MLX]
 | Start-up to first token, warm cache | 12.0 s | 0.9–2.1 s | 6–13× |
 | Peak memory, single user | 24.5 GB | 17.2 GB | −30% |
 
-<sub>M4 Max (40-core GPU, 48 GB), AC power, no background load. "After" is the final code; "Before" is the earliest measurement of each metric (see [Development progress](#development-progress)). The 8-user row compares two modes of the final code.</sub>
+<sub>M4 Max (40-core GPU, 48 GB), AC power, no background load. "After" is the final code; "Before" is the earliest measurement of each metric. The 8-user row compares two modes of the final code.</sub>
 
 ## Contents
 
@@ -24,9 +24,8 @@ A from-scratch LLM inference engine for Apple Silicon, written in C++17 on [MLX]
 6. [Implementation](#implementation)
 7. [Validation](#validation)
 8. [Results against the requirements](#results-against-the-requirements)
-9. [Development progress](#development-progress)
-10. [Limitations and next steps](#limitations-and-next-steps)
-11. [References](#references)
+9. [Limitations and next steps](#limitations-and-next-steps)
+10. [References](#references)
 
 ## Quick start
 
@@ -585,19 +584,6 @@ What the misses have in common:
 - **A 128-token chunk is too large for a 250 ms step at 8 users.** The chunk alone costs about 0.22 s, and with 8 decode rows the step lands in the 0.2–0.5 s bucket.
 - **Memory is bounded for KV but not for MLX's buffer cache.** Admission control caps KV at 12 GiB, but the allocator cache has no limit and the process footprint is not exported, so the budget held with no margin.
 - **Batch parity is a property of the kernels, not of the scheduler.**
-
-## Development progress
-
-| Stage | Commits | What changed | Measured effect |
-|---|---|---|---|
-| 1. Engine from scratch | `cedb61f` | Safetensors parser, BPE tokenizer, chat template, forward pass, scheduler, KV cache, samplers, CLI, OpenAI server | First end-to-end chat |
-| 2. 4-bit checkpoint | `11304c2` | nvfp4, mxfp8 and affine dequantization | 16.1 GiB of weights, with room left for KV |
-| 3. Weight loading | `be59b0e` `d533096` `eaaa83f` `a01ac2e` | Metal IO loader, coalesced reads, port-first start-up, hardened error paths | Start-up to first token 12.0 → 7.8 s; decode 0.5 → 1.1 tok/s |
-| 4. KV cache restructure | `4bd9871` `3280cc2` | Head-major rings and slab, in-place writes, server benchmark harness | Decode 1.0 → 2.0 tok/s with a flat step time |
-| 5. Profiling pass | `5f052cf` `fd86fd8` `749b03d` `1cfcac8` `d494e7a` | MoE `gather_qmm`, packed weights, packed batching, `compile`, KV reuse with checkpoints, KV accounting fixes, probes | Decode 2.0 → 41 tok/s; TTFT at 4.5K tokens 234 → 7.8 s |
-| 6. Telemetry and load testing | `ac62444` | `/metrics`, engine-side token timestamps, k6 sweep | 12 concurrent users with no failures; the ITL tail traced to prefill chunks |
-| 7. Cleanup | this revision | Loader split into units, layers built once, shared helpers, dead code removed | Same tokens, same speed |
-| 8. Remote load generator | this revision | `--k6-host daytona`: k6 in a Daytona sandbox, with its traffic tunnelled back over Tailscale | Saturated throughput within 1.3% of the local sweep, so local k6 did not skew it |
 
 ## Limitations and next steps
 
