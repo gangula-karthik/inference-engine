@@ -321,7 +321,6 @@ To address this, the engine introduced a custom Metal-based loader.
 | Cold weight load            |    7.49 s |                2.72 s |               2.27 s |
 | Warm weight load            |   1.13 s¹ |           1.65–1.95 s |          1.37–1.73 s |
 | Warm startup to first token |    12.0 s |                 9.5 s |                7.8 s |
-| Resident weights            |   17.3 GB |               17.3 GB |              17.3 GB |
 | HTTP port available after   | Full load |                2.66 s |               0.02 s |
 
 ¹ The mmap loader does not physically read the weights during loading. The cost is deferred to page faults during the first forward pass.
