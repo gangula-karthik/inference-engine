@@ -258,50 +258,7 @@ Overall, the redesign reduces unnecessary memory operations, keeps KV allocation
 
 ### Design patterns and SOLID
 
-```mermaid
-classDiagram
-    direction LR
-    class Engine {
-        +Submit(prompt, params, session)
-        +Poll(request)
-        +Step()
-        +Snapshot()
-    }
-    class IModel {
-        <<interface>>
-        +Forward(tokens, cache)
-        +ForwardBatch(batch)
-    }
-    class ITokenizer {
-        <<interface>>
-        +Encode(text)
-        +Decode(ids)
-    }
-    class ISampler {
-        <<interface>>
-        +Sample(logits)
-    }
-    class CacheView {
-        <<interface>>
-        +Append(visit, k, v)
-        +Offset(visit)
-        +ConvState(visit, i)
-    }
-    Engine --> IModel
-    Engine --> ITokenizer
-    Engine --> ISampler : SamplerFactory
-    Engine --> Scheduler
-    Engine --> BlockPool
-    IModel <|.. InklingModel
-    ITokenizer <|.. BpeTokenizer
-    ISampler <|.. GreedySampler
-    ISampler <|.. StochasticSampler
-    CacheView <|.. KVCache
-    InklingModel --> CacheView
-    KVCache --> BlockPool
-    Server --> Engine
-    Repl --> Engine
-```
+![Class diagram of the engine's main types and interfaces. Server and Repl use Engine, which exposes Submit(prompt, params, session), Poll(request), Step() and Snapshot(). Engine depends on IModel (implemented by InklingModel), ITokenizer (implemented by BpeTokenizer), ISampler through a SamplerFactory (implemented by GreedySampler and StochasticSampler), Scheduler and BlockPool. InklingModel uses CacheView, which exposes Append(visit, k, v), Offset(visit) and ConvState(visit, i) and is implemented by KVCache; KVCache charges BlockPool.](class-diagram.png)
 
 | Principle | Where it shows | What it buys |
 |---|---|---|
